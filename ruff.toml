@@ -1,0 +1,7 @@
+# Match the Volatility 3 v2.28.2 lint and format settings.
+line-length = 88
+target-version = "py38"
+
+[lint]
+select = ["F", "E", "W", "G", "PIE", "UP"]
+ignore = ["E501"]
