@@ -26,7 +26,6 @@ jobs:
         run: ruff format --check --diff .
 
       - name: Check Volatility plugin compatibility
-        if: hashFiles('plugins/**/*.py') != ''
         run: |
           curl --fail --silent --show-error --location \
             "https://raw.githubusercontent.com/volatilityfoundation/volatility3/v$VOLATILITY_VERSION/test/volatility3_code_analysis.py" \
