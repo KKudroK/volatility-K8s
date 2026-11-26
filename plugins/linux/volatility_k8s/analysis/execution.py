@@ -1,0 +1,114 @@
+"""Execution evidence and FD ownership for one indexed process."""
+
+from volatility3.framework.symbols import linux
+from volatility3.plugins.linux.volatility_k8s.analysis import storage
+from volatility3.plugins.linux.volatility_k8s import kernel
+from volatility3.plugins.linux.volatility_k8s.kernel import tasks
+
+
+def lineage(context, record):
+    task = record.task
+    item = "process_lineage"
+    yield record.read(
+        item,
+        "parent_pid",
+        "task.real_parent.group_leader.tgid",
+        record.location,
+        lambda: tasks.parent_pid(task),
+    )
+    try:
+        mm = task.mm
+    except kernel.READ_ERRORS as exc:
+        for field in ("exe", "argv"):
+            yield record.row(
+                item,
+                field,
+                None,
+                "task.mm",
+                record.location,
+                "unreadable",
+                kernel.failure_reason(exc),
+            )
+        return
+    if not mm:
+        return
+    location = f"{record.location}, mm VA {int(mm):#x}"
+    try:
+        path = linux.LinuxUtilities.path_for_file(context, task, mm.exe_file)
+        yield storage.path_row(record, item, "exe", path, "mm.exe_file", location)
+    except kernel.READ_ERRORS as exc:
+        yield record.row(
+            item,
+            "exe",
+            None,
+            "mm.exe_file",
+            location,
+            "unreadable",
+            kernel.failure_reason(exc),
+        )
+    try:
+        start, end = int(mm.arg_start), int(mm.arg_end)
+        location = f"{location}, process VA {start:#x}..{end:#x}"
+        layer_name = task.add_process_layer()
+        if not layer_name:
+            raise ValueError("process address space unavailable")
+        raw, reason = tasks.read_argv(context.layers[layer_name], start, end)
+        state = ("partial" if raw else "unreadable") if reason else "observed"
+        yield record.row(
+            item,
+            "argv",
+            tasks.argv_text(raw) if raw or not reason else None,
+            "mm.arg_start..arg_end",
+            location,
+            state,
+            reason,
+        )
+    except kernel.READ_ERRORS as exc:
+        yield record.row(
+            item,
+            "argv",
+            None,
+            "mm.arg_start..arg_end",
+            location,
+            "unreadable",
+            kernel.failure_reason(exc),
+        )
+
+
+def fd_rows(record, files):
+    for fd in files.entries:
+        location = f"{record.location}, FD {fd.number}, file VA {int(fd.file):#x}"
+        yield record.row(fd.item, "fd", fd.number, "files_struct.fdt", location)
+        yield record.row(
+            fd.item, "file_address", int(fd.file), "files_struct.fdt", location
+        )
+        if fd.error:
+            yield record.row(
+                fd.item,
+                "inode",
+                None,
+                "file inode",
+                location,
+                "unreadable",
+                fd.error,
+            )
+        else:
+            yield record.read(
+                fd.item,
+                "inode",
+                "inode.i_ino",
+                location,
+                lambda: int(fd.inode.i_ino),
+            )
+            if fd.item == "storage_access":
+                yield from storage.file_rows(record, fd, location)
+    if files.error:
+        yield record.row(
+            "process_lineage",
+            "fd_table",
+            None,
+            "files_struct.fdt",
+            record.location,
+            "unreadable",
+            files.error,
+        )
