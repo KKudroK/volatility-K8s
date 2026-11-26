@@ -12,6 +12,7 @@ from volatility3.plugins.linux.volatility_k8s.kernel import conntrack
 ITEM = "service_traffic_path"
 PROTOCOLS = {6: "TCP", 17: "UDP"}
 CONNTRACK_SOURCE = "struct nf_conn.tuplehash and status"
+SOCKET_NAMESPACE_UNAVAILABLE = "Socket network namespace unavailable"
 
 
 def identity(obj):
@@ -210,9 +211,29 @@ def tuple_key(record, side):
             return family, protocol, source, sport, destination, dport
 
 
+def has_destination_translation(entry):
+    reply = entry.get("reply")
+    status = entry.get("status")
+    # Linux nf_nat_setup_info sets IPS_DST_NAT when the destination in the
+    # original direction is rewritten, and stores the inverse in REPLY.
+    return (
+        tuple_key(entry, "reply") is not None
+        and isinstance(status, int)
+        and bool(status & conntrack.IPS_DST_NAT)
+        and reply[:2] != entry["original"][2:]
+    )
+
+
+def unexplained_reply_destination(entry):
+    return (
+        not entry["status"] & conntrack.IPS_SRC_NAT
+        and entry["reply"][2:] != entry["original"][:2]
+    )
+
+
 def scoped_conntrack(entries, socket_ns, local, host, links):
     if socket_ns is None:
-        return None, "Socket network namespace unavailable"
+        return None, SOCKET_NAMESPACE_UNAVAILABLE
     device = links.get((socket_ns, local))
     scope = {socket_ns}
     if device is not None:
@@ -228,16 +249,7 @@ def scoped_conntrack(entries, socket_ns, local, host, links):
     ns = entry.get("netns_address")
     if ns is None or entry.get("zone") != 0:
         return None, "Conntrack namespace or default zone not confirmed"
-    reply = entry.get("reply")
-    status = entry.get("status")
-    # Linux nf_nat_setup_info sets IPS_DST_NAT when the destination in the
-    # original direction is rewritten, and stores the inverse in REPLY.
-    if (
-        tuple_key(entry, "reply") is None
-        or not isinstance(status, int)
-        or not status & conntrack.IPS_DST_NAT
-        or reply[:2] == entry["original"][2:]
-    ):
+    if not has_destination_translation(entry):
         return None, "No observed conntrack destination translation"
     scope_evidence = {"socket_netns_address": socket_ns}
     if ns != socket_ns:
@@ -287,6 +299,19 @@ def translation_value(entry, protocol):
     return value
 
 
+def translation_row(entry, protocol, reason, limitation):
+    return workloads.evidence(
+        renderers.NotApplicableValue(),
+        "conntrack_translation",
+        json.dumps(translation_value(entry, protocol), sort_keys=True),
+        CONNTRACK_SOURCE,
+        f"nf_conn VA {entry['address']:#x}",
+        status="partial" if limitation else "observed",
+        reason=reason,
+        item=ITEM,
+    )
+
+
 def traffic_rows(metadata, inventory, topology, records, limitation=None, *, assigned):
     candidates = list(candidate_values(metadata))
     for candidate in candidates:
@@ -319,6 +344,7 @@ def traffic_rows(metadata, inventory, topology, records, limitation=None, *, ass
     ports = port_index(metadata)
     assessed_services = set()
     ambiguous_translations = {}
+    unresolved_sources = {}
     for record, (kind, address), holder, socket in inventory.observations:
         key = socket_keys.get(address) if kind == "sock" else None
         if key is None:
@@ -328,6 +354,8 @@ def traffic_rows(metadata, inventory, topology, records, limitation=None, *, ass
         service = matching[0] if len(matching) == 1 else None
         entries = by_original.get(key, ())
         socket_ns = socket.get("netns_address")
+        if socket_ns is None and entries:
+            unresolved_sources[key] = entries
         entry, evidence = scoped_conntrack(entries, socket_ns, local, host, links)
         if entry is None and not matching:
             if socket_ns is not None or not any(
@@ -348,10 +376,7 @@ def traffic_rows(metadata, inventory, topology, records, limitation=None, *, ass
         reason = None
         if entry is None:
             reason = limitation or evidence
-        elif (
-            not entry["status"] & conntrack.IPS_SRC_NAT
-            and entry["reply"][2:] != entry["original"][:2]
-        ):
+        elif unexplained_reply_destination(entry):
             reason = "Conntrack reply destination differs from original source with IPS_SRC_NAT unset"
             location += f", nf_conn VA {entry['address']:#x}"
         elif len(inventory.tuples[key]) > 1:
@@ -368,16 +393,7 @@ def traffic_rows(metadata, inventory, topology, records, limitation=None, *, ass
                         else "Multiple distinct sockets match the original conntrack tuple in the observed network scope"
                     )
                     ambiguous_translations[conntrack_address] = reason
-                    yield workloads.evidence(
-                        renderers.NotApplicableValue(),
-                        "conntrack_translation",
-                        json.dumps(translation_value(entry, protocol), sort_keys=True),
-                        CONNTRACK_SOURCE,
-                        f"nf_conn VA {conntrack_address:#x}",
-                        status="partial" if limitation else "observed",
-                        reason=reason,
-                        item=ITEM,
-                    )
+                    yield translation_row(entry, protocol, reason, limitation)
             if reason:
                 location += f", nf_conn VA {conntrack_address:#x}"
         if reason:
@@ -411,6 +427,24 @@ def traffic_rows(metadata, inventory, topology, records, limitation=None, *, ass
             if limitation
             else None,
         )
+
+    # A socket with an unreadable namespace can identify an original tuple
+    # of interest. The translation itself comes from the complete nf_conn.
+    for key, entries in unresolved_sources.items():
+        for entry in entries:
+            address = entry["address"]
+            if (
+                address in ambiguous_translations
+                or entry.get("netns_address") is None
+                or entry.get("zone") is None
+                or not has_destination_translation(entry)
+                or unexplained_reply_destination(entry)
+            ):
+                continue
+            ambiguous_translations[address] = SOCKET_NAMESPACE_UNAVAILABLE
+            yield translation_row(
+                entry, key[1], SOCKET_NAMESPACE_UNAVAILABLE, limitation
+            )
 
     unassessed = set()
     for candidate in candidates:
