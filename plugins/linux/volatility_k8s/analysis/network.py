@@ -4,11 +4,16 @@ import ipaddress
 import json
 import stat
 from collections import defaultdict
+from typing import NamedTuple
 
 from volatility3.framework import renderers
 from volatility3.plugins.linux.volatility_k8s import kernel
-from volatility3.plugins.linux.volatility_k8s.analysis import workloads
-from volatility3.plugins.linux.volatility_k8s.kernel import networking, sockets
+from volatility3.plugins.linux.volatility_k8s.analysis import dns, services, workloads
+from volatility3.plugins.linux.volatility_k8s.kernel import (
+    conntrack,
+    networking,
+    sockets,
+)
 
 TOPOLOGY = "pod_network_topology"
 SOCKETS = "socket_connections"
@@ -369,30 +374,15 @@ def reverse_peer(socket, endpoint, tuples, assigned):
         return next(iter(candidates))
 
 
-def service_endpoints(metadata):
-    result = defaultdict(list)
-    for obj in metadata.services:
-        spec = obj.get("spec", {})
-        try:
-            address = canonical_address(spec.get("clusterIP"))
-        except ValueError:
-            continue
-        ident = obj["metadata"]
-        service = {
-            "uid": ident["uid"],
-            "name": ident["name"],
-            "namespace": ident["namespace"],
-            "source": obj["_source"],
-            "location": obj["_location"],
-        }
-        for port in spec.get("ports", ()):
-            key = address, port.get("port"), port.get("protocol") or "TCP"
-            if service not in result[key]:
-                result[key].append(service)
-    return result
+class SocketInventory(NamedTuple):
+    decoded: dict
+    observations: list
+    holders: dict
+    tuples: dict
+    sockets_by_address: dict
 
 
-def socket_rows(context, module, index, files, topology, metadata):
+def collect_sockets(context, module, index, files):
     mask = context.layers[module.layer_name].address_mask
     decoded, observations, holders = {}, [], defaultdict(list)
     tuples, sockets_by_address = defaultdict(set), {}
@@ -446,12 +436,21 @@ def socket_rows(context, module, index, files, topology, metadata):
             }
             holders[identity].append(holder)
             observations.append((record, identity, holder, socket))
+    return SocketInventory(decoded, observations, holders, tuples, sockets_by_address)
 
-    assigned = namespace_addresses(topology)
+
+def socket_rows(
+    context, module, index, files, topology, metadata, inventory=None, assigned=None
+):
+    if inventory is None:
+        inventory = collect_sockets(context, module, index, files)
+    decoded, observations, holders, tuples, sockets_by_address = inventory
+    if assigned is None:
+        assigned = namespace_addresses(topology)
     owners = defaultdict(set)
     for uid, ns in pod_netns(index, topology):
         owners[ns].add(uid)
-    services = service_endpoints(metadata)
+    service_ports = services.port_index(metadata)
     # Resolve each decoded socket once. FD rows reuse these facts while
     # carrying the specific owning task and descriptor.
     for socket in decoded.values():
@@ -510,7 +509,7 @@ def socket_rows(context, module, index, files, topology, metadata):
                     }
             # MPTCP uses TCP on the wire. Keep its kernel protocol in the row.
             service_proto = "TCP" if protocol == "MPTCP" else protocol
-            matching = services.get((remote, dport, service_proto), ())
+            matching = service_ports.get((remote, dport, service_proto), ())
             if len(matching) == 1:
                 socket["remote_service"] = {
                     **matching[0],
@@ -548,4 +547,21 @@ def rows(context, module, index, files, metadata):
             issues={"kernel topology": kernel.failure_reason(exc)}
         )
     yield from topology_rows(index, topology, metadata)
-    yield from socket_rows(context, module, index, files, topology, metadata)
+    inventory = collect_sockets(context, module, index, files)
+    assigned = namespace_addresses(topology)
+    yield from socket_rows(
+        context, module, index, files, topology, metadata, inventory, assigned
+    )
+    dns_servers = {
+        holder["task_address"]
+        for _, _, holder, socket in inventory.observations
+        if socket.get("local_port") == 53 and socket.get("protocol") in {"TCP", "UDP"}
+    }
+    yield from dns.rows(context, index, metadata, dns_servers)
+    try:
+        tracked, limitation = conntrack.collect(context, module)
+    except kernel.READ_ERRORS as exc:
+        tracked, limitation = [], kernel.failure_reason(exc)
+    yield from services.traffic_rows(
+        metadata, inventory, topology, tracked, limitation, assigned=assigned
+    )

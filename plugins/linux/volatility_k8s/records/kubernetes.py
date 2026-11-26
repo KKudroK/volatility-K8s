@@ -195,6 +195,8 @@ def parse(kind, data):
         "apiVersion": "discovery.k8s.io/v1" if kind == "EndpointSlice" else "v1",
     }
     if kind == "EndpointSlice":
+        if 4 in root:
+            obj["addressType"] = one(root, 4).decode()
         meta["labels"] = {
             one(e, 1).decode(): one(e, 2).decode() for e in children(m, 11)
         }
@@ -262,6 +264,8 @@ def parse(kind, data):
                 )
             ports.append(port)
         obj["spec"] = {**strings(spec, {"clusterIP": 3}), "ports": ports}
+        if 18 in spec:
+            obj["spec"]["clusterIPs"] = [ip.decode() for ip in spec[18]]
     return obj
 
 
