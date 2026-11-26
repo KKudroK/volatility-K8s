@@ -246,19 +246,21 @@ def scoped_conntrack(entries, socket_ns, local, host, links):
 
 
 def scoped_sockets(key, inventory, ns, host, links):
-    return {
-        sock
-        for sock, peer_ns, _ in inventory.tuples.get(key, ())
-        if peer_ns == ns or (ns == host and (peer_ns, key[2]) in links)
-    }
+    matching, unresolved = set(), set()
+    for sock, peer_ns, _ in inventory.tuples.get(key, ()):
+        if peer_ns is None:
+            unresolved.add(sock)
+        elif peer_ns == ns or (ns == host and (peer_ns, key[2]) in links):
+            matching.add(sock)
+    return matching, unresolved - matching
 
 
 def translated_holders(entry, inventory, host, links):
-    possible = scoped_sockets(
+    matching, unresolved = scoped_sockets(
         tuple_key(entry, "reply"), inventory, entry["netns_address"], host, links
     )
-    if len(possible) == 1:
-        return inventory.holders["sock", next(iter(possible))]
+    if len(matching) == 1 and not unresolved:
+        return inventory.holders["sock", next(iter(matching))]
     return []
 
 
@@ -316,7 +318,7 @@ def traffic_rows(metadata, inventory, topology, records, limitation=None, *, ass
     links = host_links(topology, assigned)
     ports = port_index(metadata)
     assessed_services = set()
-    ambiguous_translations = set()
+    ambiguous_translations = {}
     for record, (kind, address), holder, socket in inventory.observations:
         key = socket_keys.get(address) if kind == "sock" else None
         if key is None:
@@ -324,15 +326,15 @@ def traffic_rows(metadata, inventory, topology, records, limitation=None, *, ass
         _, protocol, local, _, remote, remote_port = key
         matching = ports.get((remote, remote_port, protocol), ())
         service = matching[0] if len(matching) == 1 else None
-        entry, evidence = scoped_conntrack(
-            by_original.get(key, ()),
-            socket.get("netns_address"),
-            local,
-            host,
-            links,
-        )
+        entries = by_original.get(key, ())
+        socket_ns = socket.get("netns_address")
+        entry, evidence = scoped_conntrack(entries, socket_ns, local, host, links)
         if entry is None and not matching:
-            continue
+            if socket_ns is not None or not any(
+                (candidate.get("status") or 0) & conntrack.IPS_DST_NAT
+                for candidate in entries
+            ):
+                continue
         value = {
             "service": service,
             "backend_address": None,
@@ -352,27 +354,32 @@ def traffic_rows(metadata, inventory, topology, records, limitation=None, *, ass
         ):
             reason = "Conntrack reply destination differs from original source with IPS_SRC_NAT unset"
             location += f", nf_conn VA {entry['address']:#x}"
-        elif len(inventory.tuples[key]) > 1 and (
-            entry["address"] in ambiguous_translations
-            or len(scoped_sockets(key, inventory, entry["netns_address"], host, links))
-            > 1
-        ):
-            reason = "Multiple distinct sockets match the original conntrack tuple in the observed network scope"
+        elif len(inventory.tuples[key]) > 1:
             conntrack_address = entry["address"]
-            conntrack_location = f"nf_conn VA {conntrack_address:#x}"
-            location += f", {conntrack_location}"
-            if conntrack_address not in ambiguous_translations:
-                ambiguous_translations.add(conntrack_address)
-                yield workloads.evidence(
-                    renderers.NotApplicableValue(),
-                    "conntrack_translation",
-                    json.dumps(translation_value(entry, protocol), sort_keys=True),
-                    CONNTRACK_SOURCE,
-                    conntrack_location,
-                    status="partial" if limitation else "observed",
-                    reason=reason,
-                    item=ITEM,
+            reason = ambiguous_translations.get(conntrack_address)
+            if reason is None:
+                scoped, unresolved = scoped_sockets(
+                    key, inventory, entry["netns_address"], host, links
                 )
+                if len(scoped) + len(unresolved) > 1:
+                    reason = (
+                        "Multiple distinct sockets share the original conntrack tuple and a candidate's network namespace is unavailable"
+                        if unresolved
+                        else "Multiple distinct sockets match the original conntrack tuple in the observed network scope"
+                    )
+                    ambiguous_translations[conntrack_address] = reason
+                    yield workloads.evidence(
+                        renderers.NotApplicableValue(),
+                        "conntrack_translation",
+                        json.dumps(translation_value(entry, protocol), sort_keys=True),
+                        CONNTRACK_SOURCE,
+                        f"nf_conn VA {conntrack_address:#x}",
+                        status="partial" if limitation else "observed",
+                        reason=reason,
+                        item=ITEM,
+                    )
+            if reason:
+                location += f", nf_conn VA {conntrack_address:#x}"
         if reason:
             yield record.row(
                 ITEM,
