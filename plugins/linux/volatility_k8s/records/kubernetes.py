@@ -227,6 +227,10 @@ def parse(kind, data):
             ],
             "volumes": [volume(v) for v in children(spec, 1)],
         }
+        # Kubernetes core/v1 PodSpec.hostNetwork is protobuf field 11.
+        host_network = spec.get(11)
+        if host_network in ([0], [1]):
+            obj["spec"]["hostNetwork"] = bool(host_network[0])
         st = sub(root, 3)
         obj["status"] = {
             **strings(st, {"phase": 1, "podIP": 6}),
@@ -463,7 +467,7 @@ def go_status(layer, address, layout, uid, known):
         field = key[0].upper() + key[1:]
         if field in st:
             states[key] = go_container_statuses(layer, base_status, st[field])
-    return {
+    obj = {
         "kind": "Pod",
         "metadata": identity,
         "status": {
@@ -475,6 +479,20 @@ def go_status(layer, address, layout, uid, known):
         "_source": "kubelet Go Pod",
         "_location": f"process VA {base:#x}, reflection field table {desc:#x}",
     }
+    try:
+        spec_type, spec_offset = pod["Spec"]
+        flag_type, flag_offset = go_fields(layer, spec_type)["HostNetwork"]
+        # internal/abi.Type has Kind at byte 23 on the 64-bit Go layout read
+        # above. A reflected one-byte Bool field may hold only 0 or 1.
+        if flag_offset < qword(layer, spec_type) and (
+            qword(layer, flag_type) == 1 and layer.read(flag_type + 23, 1)[0] & 31 == 1
+        ):
+            flag = layer.read(base + spec_offset + flag_offset, 1)[0]
+            if flag in (0, 1):
+                obj["_host_network"] = bool(flag)
+    except ERRORS:
+        pass
+    return obj
 
 
 def go_pods(context, layer, exe, heap, known):
@@ -502,6 +520,8 @@ def go_pods(context, layer, exe, heap, known):
             p["status"] == found[0]["status"] and p["metadata"] == found[0]["metadata"]
             for p in found
         ):
+            if len({p.get("_host_network") for p in found}) != 1:
+                found[0].pop("_host_network", None)
             yield found[0]
 
 

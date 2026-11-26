@@ -3,10 +3,12 @@
 from volatility3.framework import interfaces, renderers
 from volatility3.framework.configuration import requirements
 from volatility3.framework.symbols import linux
+from volatility3.framework.symbols.linux import network as linux_network
 from volatility3.plugins.linux import mountinfo, pslist
 from volatility3.plugins.linux.volatility_k8s import output, workload_index
 from volatility3.plugins.linux.volatility_k8s.analysis import (
     execution,
+    network,
     recovery,
     storage,
     workloads,
@@ -38,6 +40,11 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
             requirements.VersionRequirement(
                 name="mountinfo", component=mountinfo.MountInfo, version=(1, 2, 4)
             ),
+            requirements.VersionRequirement(
+                name="network_symbols",
+                component=linux_network.NetSymbols,
+                version=(1, 0, 0),
+            ),
             requirements.StringRequirement(
                 name="pod",
                 description="Show evidence for this full Pod UID",
@@ -49,8 +56,11 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
         kernel = self.context.modules[self.config["kernel"]]
         tasks = pslist.PsList.list_tasks(self.context, self.config["kernel"])
         index = workload_index.build(self.context, tasks)
+        fd_cache = {}
         files = {
-            address: vfs.collect(self.context, kernel.symbol_table_name, record.task)
+            address: vfs.collect(
+                self.context, kernel.symbol_table_name, record.task, fd_cache
+            )
             for address, record in index.items()
         }
         for address, record in index.items():
@@ -67,6 +77,7 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
             catalog.metadata_files(workloads.is_metadata_path),
         )
         yield from metadata.rows(index)
+        yield from network.rows(self.context, kernel, index, files, metadata)
         observed = storage.Observations(index, catalog, metadata, files)
         yield from observed.rows(index, catalog)
         yield from recovery.rows(
