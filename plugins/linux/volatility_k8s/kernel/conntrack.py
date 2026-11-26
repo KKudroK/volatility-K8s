@@ -13,6 +13,7 @@ _MAX_WALKED_NODES = 1 << 19
 _MAX_CHAIN = 128
 
 # Linux include/uapi/linux/netfilter/nf_conntrack_common.h.
+IPS_SRC_NAT = 1 << 4
 IPS_DST_NAT = 1 << 5
 
 

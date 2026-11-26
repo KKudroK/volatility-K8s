@@ -28,7 +28,7 @@ def response_rows(observations, resources):
     for record, _, address, message in observations:
         for answer in message.answers:
             labels = answer.name.rstrip(".").split(".")
-            service = domain = None
+            service = suffix = None
             if (
                 len(labels) > 3
                 and labels[2] == "svc"
@@ -39,7 +39,7 @@ def response_rows(observations, resources):
                     for question in message.questions
                 )
             ):
-                domain = ".".join(labels[3:]) + "."
+                suffix = ".".join(labels[3:]) + "."
                 matching = service_index[labels[0], labels[1], answer.address]
                 if len(matching) == 1:
                     service = next(iter(matching.values()))
@@ -53,8 +53,9 @@ def response_rows(observations, resources):
                 "wire_length": message.length,
                 "sha256": message.sha256,
                 "observed_locations": len(copies[message.sha256]),
-                "dns_suffix": domain,
-                "cluster_domain": domain if service else None,
+                "dns_suffix": suffix,
+                # Service metadata does not establish the configured DNS zone.
+                "cluster_domain": None,
                 "service": service,
             }
             yield record.row(
@@ -66,7 +67,31 @@ def response_rows(observations, resources):
             )
 
 
-def memory_observations(context, index, dns_servers):
+def _scan_address_space(context, layer, mm):
+    sections = []
+    issues = set()
+    try:
+        for vma in mm.get_vma_iter():
+            try:
+                start, stop = int(vma.vm_start), int(vma.vm_end)
+                if 0 < start < stop and int(vma.vm_flags) & 1:
+                    sections.append((start, stop - start))
+            except kernel.READ_ERRORS as exc:
+                issues.add(f"Unreadable VMA: {kernel.failure_reason(exc)}")
+    except kernel.READ_ERRORS as exc:
+        issues.add(f"VMA enumeration stopped: {kernel.failure_reason(exc)}")
+
+    messages = []
+    status = "partial" if sections else "unreadable"
+    try:
+        messages.extend(coredns.scan(context, layer, sections))
+    except kernel.READ_ERRORS as exc:
+        issues.add(f"DNS memory scan stopped: {kernel.failure_reason(exc)}")
+        status = "partial" if messages else "unreadable"
+    return messages, issues, status
+
+
+def memory_observations(context, index, dns_servers, *, limitations=None):
     by_mm = {}
     for task_address, record in index.items():
         if not isinstance(record.pid, int) or record.pid <= 0:
@@ -87,21 +112,30 @@ def memory_observations(context, index, dns_servers):
                 layer = record.task.add_process_layer()
                 if not layer:
                     continue
-                sections = []
-                for vma in mm.get_vma_iter():
-                    start, stop = int(vma.vm_start), int(vma.vm_end)
-                    if 0 < start < stop and int(vma.vm_flags) & 1:
-                        sections.append((start, stop - start))
-                by_mm[address] = list(
-                    coredns.scan(context, context.layers[layer], sections)
+                by_mm[address] = _scan_address_space(context, context.layers[layer], mm)
+            messages, issues, status = by_mm[address]
+            if issues and limitations is not None:
+                limitations.append(
+                    record.row(
+                        ITEM,
+                        "dns_collection",
+                        None,
+                        "Process virtual memory areas",
+                        f"PID {record.pid}, kernel mm VA {address:#x}",
+                        status,
+                        "; ".join(sorted(issues)),
+                    )
                 )
-            for position, message in by_mm[address]:
+            for position, message in messages:
                 yield record, address, position, message
         except kernel.READ_ERRORS:
             continue
 
 
 def rows(context, index, metadata, dns_servers):
-    yield from response_rows(
-        list(memory_observations(context, index, dns_servers)), metadata.services
+    limitations = []
+    observations = list(
+        memory_observations(context, index, dns_servers, limitations=limitations)
     )
+    yield from response_rows(observations, metadata.services)
+    yield from limitations

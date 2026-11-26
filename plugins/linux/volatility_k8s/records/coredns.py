@@ -52,20 +52,24 @@ def _positive_response(flags):
     return flags & 0xFA4F == 0x8000
 
 
-def _name(data, pos, end=None):
+def _name(data, pos, boundaries, end=None):
     labels = []
+    positions = []
     consumed = None
     expanded = 1
     limit = len(data) if end is None else end
     while pos < limit:
+        if consumed is None:
+            positions.append(pos)
         size = data[pos]
         if size == 0:
+            boundaries.update(positions)
             return ".".join(labels) + ".", consumed or pos + 1
         if size & 0xC0 == 0xC0:
             if pos + 2 > limit:
                 break
             target = ((size & 0x3F) << 8) | data[pos + 1]
-            if not _HEADER.size <= target < pos:
+            if target >= pos or target not in boundaries:
                 break
             # Reached bytes must precede the pointer, even after following labels.
             # Shrinking the bound at every pointer also excludes label/pointer cycles.
@@ -93,13 +97,13 @@ def _edns_options(data, pos, end):
     return pos == end
 
 
-def _valid_domain_rdata(data, pos, end, typ):
+def _valid_domain_rdata(data, pos, end, typ, boundaries):
     if typ in _NAME_ONLY or typ in _PREFIXED_NAME:
-        _, after = _name(data, pos + _PREFIXED_NAME.get(typ, 0), end)
+        _, after = _name(data, pos + _PREFIXED_NAME.get(typ, 0), boundaries, end)
         return after == end
     if typ in (6, 14, 17):
-        _, after = _name(data, pos, end)
-        _, after = _name(data, after, end)
+        _, after = _name(data, pos, boundaries, end)
+        _, after = _name(data, after, boundaries, end)
         return after + (20 if typ == 6 else 0) == end
     return True
 
@@ -111,7 +115,9 @@ def parse_response(data):
         ident, flags, qd, an, ns, ar = _HEADER.unpack_from(data)
         if not _positive_response(flags) or qd != 1 or not an:
             return None
-        qname, pos = _name(data, _HEADER.size)
+        # Only validated question, owner and domain RDATA offsets can be targets.
+        boundaries = set()
+        qname, pos = _name(data, _HEADER.size, boundaries)
         qtype, qclass = _QUESTION.unpack_from(data, pos)
         if qname == "." or qclass != 1 or qtype not in (1, 28, 255):
             return None
@@ -120,14 +126,14 @@ def parse_response(data):
         opt_seen = False
         for section, count in enumerate((an, ns, ar)):
             for _ in range(count):
-                name, pos = _name(data, pos)
+                name, pos = _name(data, pos, boundaries)
                 typ, cls, ttl, length = _RR.unpack_from(data, pos)
                 pos += _RR.size
                 end = pos + length
                 if (
                     not typ
                     or end > len(data)
-                    or not _valid_domain_rdata(data, pos, end, typ)
+                    or not _valid_domain_rdata(data, pos, end, typ, boundaries)
                 ):
                     return None
                 if typ == 41:
