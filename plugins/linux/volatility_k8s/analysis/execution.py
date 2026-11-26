@@ -83,14 +83,21 @@ def fd_rows(record, files):
             fd.item, "file_address", int(fd.file), "files_struct.fdt", location
         )
         if fd.error:
+            for field, source in (
+                ("inode", "file inode"),
+                ("file_type", "inode.i_mode"),
+            ):
+                yield record.row(
+                    fd.item, field, None, source, location, "unreadable", fd.error
+                )
             yield record.row(
                 fd.item,
-                "inode",
+                "socket_state",
                 None,
-                "file inode",
+                "inode.i_mode",
                 location,
-                "unreadable",
-                fd.error,
+                "unknown",
+                "File type could not be determined",
             )
         else:
             yield record.read(
@@ -102,6 +109,10 @@ def fd_rows(record, files):
             )
             if fd.item == "storage_access":
                 yield from storage.file_rows(record, fd, location)
+        if fd.path_error and fd.item != "storage_access":
+            yield storage.path_row(
+                record, fd.item, "path", fd.path, "file.f_path", location, fd.path_error
+            )
     if files.error:
         yield record.row(
             "process_lineage",

@@ -9,10 +9,16 @@ from volatility3.plugins.linux.volatility_k8s import kernel
 from volatility3.plugins.linux.volatility_k8s.kernel.mounts import component
 
 
-def path_row(record, item, field, path, source, location):
+def path_row(record, item, field, path, source, location, reason=None):
     if not path:
         return record.row(
-            item, field, None, source, location, "unreadable", "path not recovered"
+            item,
+            field,
+            None,
+            source,
+            location,
+            "unreadable",
+            reason or "path not recovered",
         )
     if path.startswith(linux.LinuxUtilities.smear):
         return record.row(
@@ -51,6 +57,7 @@ def file_rows(record, fd, location):
         fd_path(fd.path, unlinked.integer_value == 1),
         "file.f_path",
         location,
+        fd.path_error,
     )
 
 

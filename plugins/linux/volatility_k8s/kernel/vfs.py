@@ -18,6 +18,7 @@ class Descriptor:
     inode: object
     mode: int
     error: str
+    path_error: str = ""
 
     @property
     def item(self):
@@ -43,7 +44,7 @@ class _FDArray:
             for number in range(self.scanned, count):
                 try:
                     ptr = self.slots[number]
-                    if ptr and ptr.is_readable():
+                    if ptr:
                         self.entries.append((number, ptr))
                 except kernel.READ_ERRORS as exc:
                     if self.unreadable and self.unreadable[-1][1] == number:
@@ -73,8 +74,8 @@ def files_for_task(context, table, task, fd_cache):
         return
     # Volatility 3 v2.28.2 framework/symbols/linux/__init__.py,
     # LinuxUtilities.files_descriptors_for_process filters readable file pointers
-    # and resolves paths in the same walk. Read the raw array separately so a
-    # closed slot zero cannot hide the array and each holder gets its own paths.
+    # and resolves paths in the same walk. Cache raw slots so an unreadable
+    # file still has a holder, and resolve paths separately for each holder.
     fd_table = files.fdt if files.has_member("fdt") else files
     if not fd_table:
         raise ValueError("null fdtable address")
@@ -95,13 +96,18 @@ def files_for_task(context, table, task, fd_cache):
                 table + "!array", layer, address, count=count, subtype=slot_type
             )
         )
-    for number, ptr in fd_cache[key].entries_for(count):
-        path = linux.LinuxUtilities.path_for_file(context, task, ptr, files_only=True)
-        yield number, ptr, path
+    yield from fd_cache[key].entries_for(count)
 
 
 def descriptors(context, table, task, fd_cache):
-    for number, file_ptr, path in files_for_task(context, table, task, fd_cache):
+    for number, file_ptr in files_for_task(context, table, task, fd_cache):
+        path_error = ""
+        try:
+            path = linux.LinuxUtilities.path_for_file(
+                context, task, file_ptr, files_only=True
+            )
+        except kernel.READ_ERRORS as exc:
+            path, path_error = "", kernel.failure_reason(exc)
         inode = None
         try:
             inode = file_ptr.get_inode()
@@ -111,7 +117,7 @@ def descriptors(context, table, task, fd_cache):
             error = ""
         except kernel.READ_ERRORS as exc:
             mode, error = 0, kernel.failure_reason(exc)
-        yield Descriptor(number, file_ptr, path, inode, mode, error)
+        yield Descriptor(number, file_ptr, path, inode, mode, error, path_error)
 
 
 class TaskFiles(NamedTuple):
