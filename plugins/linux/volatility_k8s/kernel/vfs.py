@@ -32,29 +32,39 @@ class Descriptor:
 class _FDArray:
     slots: object
     entries: list = field(default_factory=list)
+    unreadable: list = field(default_factory=list)
     scanned: int = 0
-    error: Optional[str] = None
 
     def entries_for(self, count):
         # An inconsistent header can expose a longer range of the same array.
         # Extend only its unread tail and preserve the range of each holder.
-        if self.scanned < count and self.error is None:
+        if self.scanned < count:
             self.slots.count = count
-            try:
-                while self.scanned < count:
-                    ptr = self.slots[self.scanned]
+            for number in range(self.scanned, count):
+                try:
+                    ptr = self.slots[number]
                     if ptr and ptr.is_readable():
-                        self.entries.append((self.scanned, ptr))
-                    self.scanned += 1
-            except kernel.READ_ERRORS as exc:
-                self.error = kernel.failure_reason(exc)
+                        self.entries.append((number, ptr))
+                except kernel.READ_ERRORS as exc:
+                    if self.unreadable and self.unreadable[-1][1] == number:
+                        start, _, reason = self.unreadable[-1]
+                        self.unreadable[-1] = (start, number + 1, reason)
+                    else:
+                        self.unreadable.append(
+                            (number, number + 1, kernel.failure_reason(exc))
+                        )
+            self.scanned = count
 
         for number, ptr in self.entries:
             if number >= count:
                 break
             yield number, ptr
-        if self.error is not None and self.scanned < count:
-            raise ValueError(self.error)
+        if missing := [
+            f"FD slots [{start}, {min(end, count)}): {reason}"
+            for start, end, reason in self.unreadable
+            if start < count
+        ]:
+            raise ValueError("; ".join(missing))
 
 
 def files_for_task(context, table, task, fd_cache):

@@ -170,8 +170,9 @@ def read_socket(context, vmlinux, descriptor):
                 lambda: str(IPv6Address(bytes_at(common.skc_v6_daddr, 16))),
             )
     elif family == "AF_UNIX":
+        result["local_address_kind"] = result["remote_address_kind"] = None
 
-        def unix_name(unix_socket):
+        def unix_name(unix_socket, kind_field):
             addr = unix_socket.addr
             if not addr:
                 return None
@@ -191,10 +192,12 @@ def read_socket(context, vmlinux, descriptor):
                     raise ValueError(
                         f"invalid abstract UNIX socket name length {length}"
                     )
+                result[kind_field] = "abstract"
                 return "@" + raw[1:].decode("utf-8", "surrogateescape")
             name, terminator, _ = raw.partition(b"\0")
             if not terminator:
                 raise ValueError("UNIX socket path has no NUL terminator")
+            result[kind_field] = "filesystem"
             return name.decode("utf-8", "surrogateescape")
 
         try:
@@ -206,7 +209,9 @@ def read_socket(context, vmlinux, descriptor):
                 kernel.failure_reason(exc)
             )
         else:
-            observe("local_address", lambda: unix_name(unix_socket))
+            observe(
+                "local_address", lambda: unix_name(unix_socket, "local_address_kind")
+            )
             peer = observe(
                 "peer_sock_address", lambda: address(unix_socket.peer) or None
             )
@@ -214,7 +219,8 @@ def read_socket(context, vmlinux, descriptor):
                 observe(
                     "remote_address",
                     lambda: unix_name(
-                        vmlinux.object("unix_sock", offset=peer, absolute=True)
+                        vmlinux.object("unix_sock", offset=peer, absolute=True),
+                        "remote_address_kind",
                     ),
                 )
 

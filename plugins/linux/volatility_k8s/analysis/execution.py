@@ -109,6 +109,6 @@ def fd_rows(record, files):
             None,
             "files_struct.fdt",
             record.location,
-            "unreadable",
+            "partial" if files.entries else "unreadable",
             files.error,
         )
