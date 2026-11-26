@@ -1,0 +1,551 @@
+"""Attach namespace and socket evidence to cgroup-confirmed workloads."""
+
+import ipaddress
+import json
+import stat
+from collections import defaultdict
+
+from volatility3.framework import renderers
+from volatility3.plugins.linux.volatility_k8s import kernel
+from volatility3.plugins.linux.volatility_k8s.analysis import workloads
+from volatility3.plugins.linux.volatility_k8s.kernel import networking, sockets
+
+TOPOLOGY = "pod_network_topology"
+SOCKETS = "socket_connections"
+TASK_NETNS = "task.nsproxy.net_ns"
+DEVICE_LIST = "net.dev_base_head"
+SOCKET_CHAIN = "file.private_data -> socket.sk"
+
+
+def topology_evidence(uid, field, value, source, location, **kwargs):
+    return workloads.evidence(
+        uid if uid is not None else renderers.NotApplicableValue(),
+        field,
+        json.dumps(value, sort_keys=True) if isinstance(value, dict) else value,
+        source,
+        location,
+        item=TOPOLOGY,
+        **kwargs,
+    )
+
+
+def pod_netns(index, topology):
+    for address, record in index.items():
+        ns = topology.task_netns.get(address)
+        if record.owner.status == "workload" and ns is not None:
+            yield record.owner.uid, ns
+
+
+def declared_host_network(uid, metadata):
+    values = []
+    for obj in metadata.observations.get(uid, ()):
+        if obj.get("_historical"):
+            continue
+        flag = obj.get("spec", {}).get("hostNetwork", obj.get("_host_network"))
+        if type(flag) is bool:
+            values.append((obj, flag))
+    latest = workloads.latest_matches(values)
+    if len({flag for _, flag in latest}) == 1:
+        return latest[0]
+
+
+def readable_netns(topology, address):
+    ns = topology.task_netns.get(address)
+    return ns if topology.namespaces.get(ns, {}).get("netns_inum") else None
+
+
+def task_netns_location(record, topology, address):
+    location = record.location
+    ns = topology.task_netns.get(address)
+    if ns is not None:
+        location += f", struct net VA {ns:#x}"
+    if topology.host_netns is not None:
+        location += f", host VA {topology.host_netns:#x}"
+    return location
+
+
+def pod_host_sharing(uid, sandboxes, containers, index, topology):
+    runtime_source = "runtime identity + cgroup"
+    location = renderers.NotApplicableValue()
+    ns = None
+    if not sandboxes:
+        reason = "No confirmed sandbox ID linked to a current task"
+    elif len(sandboxes) > 1:
+        reason = "Conflicting sandbox IDs linked to current tasks"
+        location = "; ".join(loc for _, loc in sandboxes.values())
+    else:
+        sid, (runtime_source, runtime_location) = next(iter(sandboxes.items()))
+        addresses = containers[sid]
+        namespaces = {readable_netns(topology, address) for address in addresses}
+        location = f"{runtime_location}; " + "; ".join(
+            task_netns_location(index[address], topology, address)
+            for address in addresses
+        )
+        if len(namespaces - {None}) > 1:
+            reason = "Conflicting sandbox task network namespaces"
+        elif None in namespaces:
+            reason = "Sandbox task network namespace unavailable"
+        elif topology.host_netns is None:
+            reason = "Host network namespace unavailable"
+        else:
+            ns = next(iter(namespaces))
+            reason = None
+    host_source = topology.host_netns_source or "host network namespace"
+    return topology_evidence(
+        uid,
+        "shares_host_netns",
+        int(ns == topology.host_netns) if reason is None else None,
+        f"{TASK_NETNS} + {runtime_source} + {host_source}",
+        location,
+        status="observed" if reason is None else "unknown",
+        reason=reason,
+    )
+
+
+def topology_rows(index, topology, metadata):
+    tasks_by_pod = defaultdict(lambda: defaultdict(list))
+    witnesses = defaultdict(dict)
+    for address, record in index.items():
+        if record.owner.status == "workload":
+            uid, cid = record.owner.uid, record.owner.cid
+            tasks_by_pod[uid][cid].append(address)
+            ns = topology.task_netns.get(address)
+            if ns is not None:
+                witnesses[ns].setdefault(uid, record)
+    na = renderers.NotApplicableValue()
+    for field, message in sorted(topology.issues.items()):
+        yield topology_evidence(
+            None,
+            "namespace_collection",
+            None,
+            field,
+            na,
+            status="partial",
+            reason=message,
+        )
+
+    for uid, containers in sorted(tasks_by_pod.items()):
+        declaration = declared_host_network(uid, metadata)
+        if declaration:
+            pod, flag = declaration
+            yield topology_evidence(
+                uid,
+                "host_network_declared",
+                int(flag),
+                pod["_source"],
+                pod["_location"] + ", PodSpec.hostNetwork",
+            )
+        else:
+            yield topology_evidence(
+                uid,
+                "host_network_declared",
+                None,
+                "PodSpec.hostNetwork",
+                na,
+                status="unknown",
+                reason="No unambiguous Pod spec declaration",
+            )
+
+        # Stage 5 already corroborates these runtime IDs with current cgroups.
+        # The sandbox's own task supplies the namespace, never its process name.
+        sandboxes = {}
+        for cid in sorted(containers):
+            entry = metadata.attempts.get((uid, cid))
+            if entry and entry[0][:2] == (uid, cid) and entry[0][2] in containers:
+                sid = entry[0][2]
+                if sid not in sandboxes or cid == sid:
+                    sandboxes[sid] = entry[1:]
+        for sid, (source, location) in sorted(sandboxes.items()):
+            for address in containers[sid]:
+                ns = topology.task_netns.get(address)
+                record = index[address]
+                observation = topology.namespaces.get(ns, {})
+                yield topology_evidence(
+                    uid,
+                    "sandbox",
+                    {
+                        "sandbox_id": sid,
+                        "task_address": address,
+                        "netns_address": ns,
+                        "netns_inum": observation.get("netns_inum"),
+                    },
+                    f"{source} + {TASK_NETNS}",
+                    f"{location}; {record.location}",
+                    cid=sid,
+                    pid=record.pid,
+                    status="observed" if ns is not None else "partial",
+                    reason=None
+                    if ns is not None
+                    else "Sandbox task network namespace unavailable",
+                )
+        if not sandboxes:
+            yield topology_evidence(
+                uid,
+                "sandbox",
+                None,
+                "runtime identity + cgroup",
+                na,
+                status="unknown",
+                reason="No confirmed sandbox ID linked to a current task",
+            )
+
+        yield pod_host_sharing(uid, sandboxes, containers, index, topology)
+        host_source = topology.host_netns_source or "host network namespace"
+        for addresses in containers.values():
+            for address in addresses:
+                record = index[address]
+                ns = readable_netns(topology, address)
+                reason = None
+                if ns is None:
+                    reason = "Task network namespace unavailable"
+                elif topology.host_netns is None:
+                    reason = "Host network namespace unavailable"
+                yield record.row(
+                    TOPOLOGY,
+                    "task_shares_host_netns",
+                    int(ns == topology.host_netns) if reason is None else None,
+                    f"{TASK_NETNS} + {host_source}",
+                    task_netns_location(record, topology, address),
+                    "observed" if reason is None else "unknown",
+                    reason,
+                )
+
+        if not any(
+            address in topology.task_netns
+            for values in containers.values()
+            for address in values
+        ):
+            yield topology_evidence(
+                uid,
+                "namespace",
+                None,
+                TASK_NETNS,
+                na,
+                status="unreadable",
+                reason="No network namespace read from this Pod's tasks",
+            )
+
+    for ns, details in sorted(topology.namespaces.items()):
+        uids = sorted(witnesses[ns])
+        if not uids or ns == topology.host_netns:
+            uids.insert(0, None)
+        location = f"struct net VA {ns:#x}"
+        for uid in uids:
+            inum = details.get("netns_inum")
+            witness = witnesses[ns].get(uid)
+            yield topology_evidence(
+                uid,
+                "namespace",
+                {"netns_address": ns, "netns_inum": inum},
+                TASK_NETNS if uid else "kernel network namespaces",
+                f"{location}; {witness.location}" if witness else location,
+                cid=witness.owner.cid if witness else None,
+                pid=witness.pid if witness else None,
+                status="observed" if inum is not None else "partial",
+            )
+            for device in details["interfaces"]:
+                value = {**device, "netns_address": ns, "netns_inum": inum}
+                address = device.get("device_address")
+                device_location = (
+                    f"{location}, net_device VA {address:#x}" if address else location
+                )
+                yield topology_evidence(
+                    uid,
+                    "interface",
+                    value,
+                    DEVICE_LIST,
+                    device_location,
+                    status="partial"
+                    if device.get("issues")
+                    or device.get("peer_status") in ("unknown", "unreadable")
+                    else "observed",
+                )
+            if details.get("issues"):
+                yield topology_evidence(
+                    uid,
+                    "interface_list",
+                    None,
+                    DEVICE_LIST,
+                    location,
+                    status="partial",
+                    reason="; ".join(
+                        f"{field}: {message}"
+                        for field, message in sorted(details["issues"].items())
+                    ),
+                )
+
+
+def canonical_address(value):
+    address = ipaddress.ip_address(value)
+    return getattr(address, "ipv4_mapped", None) or address
+
+
+def remote_endpoint(socket):
+    if socket.get("family") not in ("AF_INET", "AF_INET6"):
+        return None
+    if socket.get("state") in ("LISTEN", "UNCONNECTED"):
+        return None
+    protocol = socket.get("protocol")
+    port = socket.get("remote_port")
+    if protocol not in ("TCP", "UDP", "MPTCP") or not port:
+        return None
+    try:
+        address = canonical_address(socket.get("remote_address"))
+    except ValueError:
+        return None
+    if not address.is_unspecified:
+        return protocol, address, port
+
+
+def endpoint_tuple(socket):
+    target = remote_endpoint(socket)
+    port = socket.get("local_port")
+    if not target or not port:
+        return None
+    protocol, remote, remote_port = target
+    try:
+        local = canonical_address(socket.get("local_address"))
+    except ValueError:
+        return None
+    if not local.is_unspecified and local.version == remote.version:
+        return local.version, protocol, local, port, remote, remote_port
+
+
+def namespace_addresses(topology):
+    assigned = defaultdict(set)
+    if {"net_namespace_list", "kernel topology"} & topology.issues.keys():
+        return assigned
+    incomplete = set()
+    for ns, info in topology.namespaces.items():
+        if info.get("issues"):
+            return defaultdict(set)
+        for device in info["interfaces"]:
+            errors = device.get("issues", {})
+            if "nd_net" in errors:
+                return defaultdict(set)
+            if "ip_ptr" in errors:
+                incomplete.add(4)
+            if "ip6_ptr" in errors:
+                incomplete.add(6)
+            for address in device.get("addresses", []):
+                try:
+                    assigned[canonical_address(address)].add(ns)
+                except ValueError:
+                    continue
+    for address in list(assigned):
+        if address.version in incomplete:
+            del assigned[address]
+    return assigned
+
+
+def reverse_peer(socket, endpoint, tuples, assigned):
+    family, protocol, local, sport, remote, dport = endpoint
+    local_ns = socket.get("netns_address")
+    if local_ns is None:
+        return None
+    requires_link = local.is_link_local or remote.is_link_local
+    local_ifindex = socket.get("bound_ifindex") or 0
+    if requires_link and local_ifindex <= 0:
+        return None
+    candidates = set()
+    for peer, remote_ns, remote_ifindex in tuples.get(
+        (family, protocol, remote, dport, local, sport), ()
+    ):
+        if peer == socket.get("sock_address") or remote_ns is None:
+            continue
+        # A link-local zone is identified by its interface context (RFC 4007).
+        # Equal namespace IDs alone cannot prove a shared link.
+        if requires_link and (remote_ns != local_ns or remote_ifindex != local_ifindex):
+            continue
+        # Across namespaces the observed interface addresses must support both
+        # sides of the tuple. Scoped addresses cannot prove a cross-netns match.
+        if remote_ns == local_ns or (
+            not (local.is_loopback or remote.is_loopback)
+            and assigned[local] == {local_ns}
+            and assigned[remote] == {remote_ns}
+        ):
+            candidates.add(peer)
+    if len(candidates) == 1:
+        return next(iter(candidates))
+
+
+def service_endpoints(metadata):
+    result = defaultdict(list)
+    for obj in metadata.services:
+        spec = obj.get("spec", {})
+        try:
+            address = canonical_address(spec.get("clusterIP"))
+        except ValueError:
+            continue
+        ident = obj["metadata"]
+        service = {
+            "uid": ident["uid"],
+            "name": ident["name"],
+            "namespace": ident["namespace"],
+            "source": obj["_source"],
+            "location": obj["_location"],
+        }
+        for port in spec.get("ports", ()):
+            key = address, port.get("port"), port.get("protocol") or "TCP"
+            if service not in result[key]:
+                result[key].append(service)
+    return result
+
+
+def socket_rows(context, module, index, files, topology, metadata):
+    mask = context.layers[module.layer_name].address_mask
+    decoded, observations, holders = {}, [], defaultdict(list)
+    tuples, sockets_by_address = defaultdict(set), {}
+    # rrudrok's scan_network groups on struct sock. Preserve the actual task
+    # and FD pairs too, so dup() and shared file tables keep every holder.
+    for address, record in index.items():
+        for descriptor in files[address].entries:
+            if not stat.S_ISSOCK(descriptor.mode):
+                continue
+            file_address = int(descriptor.file) & mask
+            if file_address not in decoded:
+                try:
+                    decoded[file_address] = sockets.read_socket(
+                        context, module, descriptor
+                    )
+                except kernel.READ_ERRORS as exc:
+                    decoded[file_address] = {
+                        "issues": {"socket": kernel.failure_reason(exc)}
+                    }
+            socket = decoded[file_address]
+            sock_address = socket.get("sock_address")
+            if sock_address and "sock_backlink" not in socket.get("issues", {}):
+                identity = "sock", sock_address
+                sockets_by_address[sock_address] = socket
+                endpoint = endpoint_tuple(socket)
+                if endpoint:
+                    tuples[endpoint].add(
+                        (
+                            sock_address,
+                            socket.get("netns_address"),
+                            socket.get("bound_ifindex"),
+                        )
+                    )
+            elif socket.get("socket_address"):
+                identity = "socket", socket["socket_address"]
+            else:
+                identity = "file", file_address
+            owner = record.owner
+            try:
+                inode = int(descriptor.inode.i_ino)
+            except kernel.READ_ERRORS:
+                inode = None
+            holder = {
+                "task_address": address & mask,
+                "pid": record.pid if isinstance(record.pid, int) else None,
+                "fd": descriptor.number,
+                "file_address": file_address,
+                "inode": inode,
+                "pod_uid": owner.uid if owner.status == "workload" else None,
+                "container_id": owner.cid if owner.status == "workload" else None,
+            }
+            holders[identity].append(holder)
+            observations.append((record, identity, holder, socket))
+
+    assigned = namespace_addresses(topology)
+    owners = defaultdict(set)
+    for uid, ns in pod_netns(index, topology):
+        owners[ns].add(uid)
+    services = service_endpoints(metadata)
+    # Resolve each decoded socket once. FD rows reuse these facts while
+    # carrying the specific owning task and descriptor.
+    for socket in decoded.values():
+        if "sock_backlink" in socket.get("issues", {}):
+            continue
+        endpoint = endpoint_tuple(socket)
+        peer = None
+        basis = None
+        if endpoint:
+            peer = reverse_peer(socket, endpoint, tuples, assigned)
+            basis = (
+                "reverse socket tuple and identical bound interface"
+                if endpoint[2].is_link_local or endpoint[4].is_link_local
+                else "reverse socket tuple"
+            )
+            if peer:
+                opposite = sockets_by_address[peer]
+                reverse = endpoint_tuple(opposite)
+                if not reverse or reverse_peer(
+                    opposite, reverse, tuples, assigned
+                ) != socket.get("sock_address"):
+                    peer = None
+        elif socket.get("peer_sock_address") in sockets_by_address:
+            candidate = socket["peer_sock_address"]
+            opposite = sockets_by_address[candidate]
+            if opposite.get("family") == "AF_UNIX" and opposite.get(
+                "peer_sock_address"
+            ) == socket.get("sock_address"):
+                peer = candidate
+                basis = "reciprocal UNIX socket peer pointer"
+        if peer:
+            socket["peer"] = {
+                "sock_address": peer,
+                "basis": basis,
+                "pod_uids": sorted(
+                    {p["pod_uid"] for p in holders["sock", peer] if p["pod_uid"]}
+                ),
+            }
+
+        target = remote_endpoint(socket)
+        if target:
+            protocol, remote, dport = target
+            candidates = assigned[remote]
+            if len(candidates) == 1 and not remote.is_link_local:
+                ns = next(iter(candidates))
+                if (
+                    topology.host_netns is not None
+                    and ns != topology.host_netns
+                    and len(owners[ns]) == 1
+                    and (ns == socket.get("netns_address") or not remote.is_loopback)
+                ):
+                    socket["remote_pod"] = {
+                        "uid": next(iter(owners[ns])),
+                        "netns_address": ns,
+                        "basis": "unique observed interface address in a Pod network namespace",
+                    }
+            # MPTCP uses TCP on the wire. Keep its kernel protocol in the row.
+            service_proto = "TCP" if protocol == "MPTCP" else protocol
+            matching = services.get((remote, dport, service_proto), ())
+            if len(matching) == 1:
+                socket["remote_service"] = {
+                    **matching[0],
+                    "basis": "Service ClusterIP and port",
+                }
+
+    for record, identity, holder, socket in observations:
+        value = {**socket, **holder, "holders": holders[identity]}
+        issues = socket.get("issues") or {}
+        status = "observed"
+        if issues:
+            status = (
+                "partial"
+                if socket.get("socket_address") or socket.get("sock_address")
+                else "unreadable"
+            )
+        yield record.row(
+            SOCKETS,
+            "socket",
+            json.dumps(value, sort_keys=True),
+            SOCKET_CHAIN,
+            f"{record.location}, FD {holder['fd']}, file VA {holder['file_address']:#x}",
+            status=status,
+            reason="; ".join(
+                f"{field}: {why}" for field, why in sorted(issues.items())
+            ),
+        )
+
+
+def rows(context, module, index, files, metadata):
+    try:
+        topology = networking.collect(context, module, index)
+    except kernel.READ_ERRORS as exc:
+        topology = networking.Topology(
+            issues={"kernel topology": kernel.failure_reason(exc)}
+        )
+    yield from topology_rows(index, topology, metadata)
+    yield from socket_rows(context, module, index, files, topology, metadata)

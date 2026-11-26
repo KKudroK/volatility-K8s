@@ -1,12 +1,11 @@
-"""Enumerate each process's FD table once, preserving every file holder."""
+"""Read shared FD arrays once and resolve paths for every file holder."""
 
 import stat
 from collections import defaultdict
 from itertools import chain
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import NamedTuple, Optional
 
-from volatility3.framework.objects import utility
 from volatility3.framework.symbols import linux
 from volatility3.plugins.linux.volatility_k8s import kernel
 
@@ -19,6 +18,7 @@ class Descriptor:
     inode: object
     mode: int
     error: str
+    path_error: str = ""
 
     @property
     def item(self):
@@ -29,39 +29,85 @@ class Descriptor:
         return "process_lineage"
 
 
-def files_for_task(context, table, task):
+@dataclass
+class _FDArray:
+    slots: object
+    entries: list = field(default_factory=list)
+    unreadable: list = field(default_factory=list)
+    scanned: int = 0
+
+    def entries_for(self, count):
+        # An inconsistent header can expose a longer range of the same array.
+        # Extend only its unread tail and preserve the range of each holder.
+        if self.scanned < count:
+            self.slots.count = count
+            for number in range(self.scanned, count):
+                try:
+                    ptr = self.slots[number]
+                    if ptr:
+                        self.entries.append((number, ptr))
+                except kernel.READ_ERRORS as exc:
+                    if self.unreadable and self.unreadable[-1][1] == number:
+                        start, _, reason = self.unreadable[-1]
+                        self.unreadable[-1] = (start, number + 1, reason)
+                    else:
+                        self.unreadable.append(
+                            (number, number + 1, kernel.failure_reason(exc))
+                        )
+            self.scanned = count
+
+        for number, ptr in self.entries:
+            if number >= count:
+                break
+            yield number, ptr
+        if missing := [
+            f"FD slots [{start}, {min(end, count)}): {reason}"
+            for start, end, reason in self.unreadable
+            if start < count
+        ]:
+            raise ValueError("; ".join(missing))
+
+
+def files_for_task(context, table, task, fd_cache):
     files = task.files
     if not files:
         return
     # Volatility 3 v2.28.2 framework/symbols/linux/__init__.py,
-    # LinuxUtilities.files_descriptors_for_process: header failures end the iterator.
-    first = files.get_fds()
-    count = int(files.get_max_fds())
+    # LinuxUtilities.files_descriptors_for_process filters readable file pointers
+    # and resolves paths in the same walk. Cache raw slots so an unreadable
+    # file still has a holder, and resolve paths separately for each holder.
+    fd_table = files.fdt if files.has_member("fdt") else files
+    if not fd_table:
+        raise ValueError("null fdtable address")
+    count = int(fd_table.max_fds)
     if not 0 < count <= 500000:
         raise ValueError("invalid files_struct maximum FD count")
-    if first:
-        yield from linux.LinuxUtilities.files_descriptors_for_process(
-            context, table, task, files_only=True
-        )
-        return
-    # get_fds() returns the dereferenced first slot, not the array address.
-    # The upstream zero guard skips a valid array if descriptor 0 is closed.
-    if not first.vol.offset:
+    fd = fd_table.fd
+    address = int(fd)
+    if not address:
         raise ValueError("null FD array address")
-    array = utility.array_of_pointers(
-        first, count=count, subtype=table + "!file", context=context
-    )
-    for number, ptr in enumerate(array):
-        if ptr and ptr.is_readable():
-            yield (
-                number,
-                ptr,
-                linux.LinuxUtilities.path_for_file(context, task, ptr, files_only=True),
+    layer, slot_type = fd.vol.native_layer_name, fd.vol.subtype
+    if address + count * slot_type.size - 1 > context.layers[layer].address_mask:
+        raise ValueError("FD array exceeds layer address space")
+    key = (layer, address)
+    if key not in fd_cache:
+        fd_cache[key] = _FDArray(
+            context.object(
+                table + "!array", layer, address, count=count, subtype=slot_type
             )
+        )
+    yield from fd_cache[key].entries_for(count)
 
 
-def descriptors(context, table, task):
-    for number, file_ptr, path in files_for_task(context, table, task):
+def descriptors(context, table, task, fd_cache):
+    for number, file_ptr in files_for_task(context, table, task, fd_cache):
+        path_error = ""
+        try:
+            path = linux.LinuxUtilities.path_for_file(
+                context, task, file_ptr, files_only=True
+            )
+        except kernel.READ_ERRORS as exc:
+            path, path_error = "", kernel.failure_reason(exc)
         inode = None
         try:
             inode = file_ptr.get_inode()
@@ -71,7 +117,7 @@ def descriptors(context, table, task):
             error = ""
         except kernel.READ_ERRORS as exc:
             mode, error = 0, kernel.failure_reason(exc)
-        yield Descriptor(number, file_ptr, path, inode, mode, error)
+        yield Descriptor(number, file_ptr, path, inode, mode, error, path_error)
 
 
 class TaskFiles(NamedTuple):
@@ -79,10 +125,12 @@ class TaskFiles(NamedTuple):
     error: Optional[str]
 
 
-def collect(context, table, task):
+def collect(context, table, task, fd_cache=None):
     entries = []
     try:
-        entries.extend(descriptors(context, table, task))
+        entries.extend(
+            descriptors(context, table, task, {} if fd_cache is None else fd_cache)
+        )
     except kernel.READ_ERRORS as exc:
         return TaskFiles(entries, kernel.failure_reason(exc))
     return TaskFiles(entries, None)

@@ -10,7 +10,7 @@ MEMBERS = {
 }
 
 
-def split_btf_fields(module, table):
+def split_btf_fields(module, table, members=MEMBERS):
     # Linux kernel/bpf/btf.c btf_type_by_id and btf_str_by_offset. Read the
     # kernel's decoded type index and its base/module string tables via the ISF.
     layer = module.context.layers[module.layer_name]
@@ -38,12 +38,12 @@ def split_btf_fields(module, table):
         if not typ or (int(typ.info) >> 24) & 31 != 4:
             continue
         struct = name(int(typ.name_off))
-        if struct not in MEMBERS:
+        if struct not in members:
             continue
         if struct in fields:
             return {}
         n = int(typ.info) & 0xFFFF
-        members = module.object(
+        entries = module.object(
             "array",
             offset=int(typ) + module.get_type("btf_type").size,
             absolute=True,
@@ -51,28 +51,28 @@ def split_btf_fields(module, table):
             subtype=module.get_type("btf_member"),
         )
         offsets = {}
-        for m in members:
+        for m in entries:
             key = name(int(m.name_off))
             bits = int(m.offset)
-            if key in MEMBERS[struct] and bits % 8 == 0 and bits < 1 << 24:
+            if key in members[struct] and bits % 8 == 0 and bits < 1 << 24:
                 offsets[key] = bits // 8
-        if set(offsets) == set(MEMBERS[struct]):
+        if set(offsets) == set(members[struct]):
             fields[struct] = offsets
-    return fields if fields.keys() == MEMBERS.keys() else {}
+    return fields if fields.keys() == members.keys() else {}
 
 
-def layout(module):
+def layout(module, module_name="overlay", members=MEMBERS):
     try:
-        if all(module.has_type(t) for t in MEMBERS):
+        if all(module.has_type(t) for t in members):
             return {
                 t: {k: module.get_type(t).relative_child_offset(k) for k in fields}
-                for t, fields in MEMBERS.items()
+                for t, fields in members.items()
             }
         if module.has_symbol("btf_modules"):
             head = module.object_from_symbol("btf_modules").cast("list_head")
             for entry in head.to_list(module.symbol_table_name + "!btf_module", "list"):
-                if utility.array_to_string(entry.module.name) == "overlay":
-                    return split_btf_fields(module, entry.btf)
+                if utility.array_to_string(entry.module.name) == module_name:
+                    return split_btf_fields(module, entry.btf, members)
     except (*kernel.READ_ERRORS, UnicodeError, KeyError):
         pass
     return {}
