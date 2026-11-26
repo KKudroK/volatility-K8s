@@ -4,6 +4,7 @@ from volatility3.framework import interfaces, renderers
 from volatility3.framework.configuration import requirements
 from volatility3.framework.symbols import linux
 from volatility3.framework.symbols.linux import network as linux_network
+from volatility3.framework.symbols.linux.utilities import modules
 from volatility3.plugins.linux import mountinfo, pslist
 from volatility3.plugins.linux.volatility_k8s import output, workload_index
 from volatility3.plugins.linux.volatility_k8s.analysis import (
@@ -44,6 +45,9 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
                 name="network_symbols",
                 component=linux_network.NetSymbols,
                 version=(1, 0, 0),
+            ),
+            requirements.VersionRequirement(
+                name="linux_modules", component=modules.Modules, version=(3, 0, 0)
             ),
             requirements.StringRequirement(
                 name="pod",
