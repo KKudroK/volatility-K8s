@@ -3,17 +3,27 @@
 from volatility3.framework import interfaces, renderers
 from volatility3.framework.configuration import requirements
 from volatility3.framework.symbols import linux
-from volatility3.plugins.linux import pslist
+from volatility3.plugins.linux import mountinfo, pslist
 from volatility3.plugins.linux.volatility_k8s import output, workload_index
-from volatility3.plugins.linux.volatility_k8s.analysis import execution, workloads
-from volatility3.plugins.linux.volatility_k8s.kernel import credentials, namespaces, vfs
+from volatility3.plugins.linux.volatility_k8s.analysis import (
+    execution,
+    recovery,
+    storage,
+    workloads,
+)
+from volatility3.plugins.linux.volatility_k8s.kernel import (
+    credentials,
+    mounts,
+    namespaces,
+    vfs,
+)
 
 
 class VolatilityK8s(interfaces.plugins.PluginInterface):
     """Reports Kubernetes workload evidence recovered from Linux node memory."""
 
     _required_framework_version = (2, 13, 0)
-    _version = (0, 2, 0)
+    _version = (0, 3, 0)
 
     @classmethod
     def get_requirements(cls):
@@ -24,6 +34,9 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
             ),
             requirements.VersionRequirement(
                 name="linuxutils", component=linux.LinuxUtilities, version=(2, 4, 0)
+            ),
+            requirements.VersionRequirement(
+                name="mountinfo", component=mountinfo.MountInfo, version=(1, 2, 4)
             ),
             requirements.StringRequirement(
                 name="pod",
@@ -46,6 +59,19 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
             yield from execution.fd_rows(record, files[address])
             yield from credentials.rows(record)
         yield from namespaces.rows(kernel, index)
+        catalog = mounts.Catalog(self.context, kernel, index)
+        metadata = workloads.collect_metadata(
+            self.context,
+            kernel,
+            index,
+            catalog.metadata_files(workloads.is_metadata_path),
+        )
+        yield from metadata.rows(index)
+        observed = storage.Observations(index, catalog, metadata, files)
+        yield from observed.rows(index, catalog)
+        yield from recovery.rows(
+            kernel, index, catalog, observed, self.config.get("pod"), self.open
+        )
 
     def run(self) -> renderers.TreeGrid:
         return output.tree_grid(self._rows(), self.config.get("pod"))
