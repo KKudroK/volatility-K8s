@@ -366,7 +366,7 @@ def go_slices(layer, base, field):
         yield ptr + i * stride, layout
 
 
-def go_layouts(context, layer, exe):
+def go_layouts(context, layer, exe, pod_list=False):
     name_refs = {
         struct.pack("<Q", p - 1)
         for p, _ in scan(context, layer, [b"\x08TypeMeta"], exe)
@@ -381,15 +381,20 @@ def go_layouts(context, layer, exe):
                 or pod["TypeMeta"][1] != 0
             ):
                 continue
-            meta, spec, st = (
-                go_fields(layer, pod[k][0]) for k in ("ObjectMeta", "Spec", "Status")
-            )
-            if (
-                {"UID", "Name", "Namespace", "ResourceVersion"} <= meta.keys()
-                and {"Volumes", "Containers", "InitContainers"} <= spec.keys()
-                and {"Phase", "ContainerStatuses", "Conditions", "PodIP"} <= st.keys()
-            ):
+            meta = go_fields(layer, pod["ObjectMeta"][0])
+            if not {"UID", "Name", "Namespace", "ResourceVersion"} <= meta.keys():
+                continue
+            spec = go_fields(layer, pod["Spec"][0])
+            if not {"Volumes", "Containers", "InitContainers"} <= spec.keys():
+                continue
+            try:
+                st = go_fields(layer, pod["Status"][0])
+            except ERRORS:
+                st = {}
+            if {"Phase", "ContainerStatuses", "Conditions", "PodIP"} <= st.keys():
                 yield addr, pod, meta, st
+            elif pod_list:
+                yield addr, pod, meta, {}
         except ERRORS:
             continue
 
@@ -477,6 +482,30 @@ def go_container_names(layer, base, layout):
     return declared_container_names(spec)
 
 
+def go_status_fields(layer, base_status, st):
+    phase = go_string(layer, base_status + st["Phase"][1], 16)
+    if phase not in ("Pending", "Running", "Failed", "Succeeded", "Unknown"):
+        return
+    conditions = []
+    for a, f in go_slices(layer, base_status, st["Conditions"]):
+        if go_string(layer, a + f["Type"][1], 64) == "Ready":
+            ready = go_string(layer, a + f["Status"][1], 16)
+            if ready not in ("True", "False", "Unknown") or conditions:
+                return
+            conditions.append({"type": "Ready", "status": ready})
+    states = {}
+    for key in STATUS_LISTS:
+        field = key[0].upper() + key[1:]
+        if field in st:
+            states[key] = go_container_statuses(layer, base_status, st[field])
+    return {
+        "conditions": conditions,
+        **states,
+        "phase": phase,
+        "podIP": go_string(layer, base_status + st["PodIP"][1], 64),
+    }
+
+
 def go_status(layer, address, layout, uid, known, pod_list=False):
     desc, pod, meta, st = layout
     m = address - meta["UID"][1]
@@ -496,31 +525,16 @@ def go_status(layer, address, layout, uid, known, pod_list=False):
         or not identity["resourceVersion"].isdigit()
     ):
         return
-    base_status = base + pod["Status"][1]
-    phase = go_string(layer, base_status + st["Phase"][1], 16)
-    if phase not in ("Pending", "Running", "Failed", "Succeeded", "Unknown"):
+    try:
+        status = go_status_fields(layer, base + pod["Status"][1], st)
+    except ERRORS:
+        status = None
+    if status is None and not pod_list:
         return
-    conditions = []
-    for a, f in go_slices(layer, base_status, st["Conditions"]):
-        if go_string(layer, a + f["Type"][1], 64) == "Ready":
-            ready = go_string(layer, a + f["Status"][1], 16)
-            if ready not in ("True", "False", "Unknown") or conditions:
-                return
-            conditions.append({"type": "Ready", "status": ready})
-    states = {}
-    for key in STATUS_LISTS:
-        field = key[0].upper() + key[1:]
-        if field in st:
-            states[key] = go_container_statuses(layer, base_status, st[field])
     obj = {
         "kind": "Pod",
         "metadata": identity,
-        "status": {
-            "conditions": conditions,
-            **states,
-            "phase": phase,
-            "podIP": go_string(layer, base_status + st["PodIP"][1], 64),
-        },
+        "status": status or {},
         "_source": "kubelet Go Pod",
         "_location": f"process VA {base:#x}, reflection field table {desc:#x}",
     }
@@ -528,7 +542,7 @@ def go_status(layer, address, layout, uid, known, pod_list=False):
         spec_type, spec_offset = pod["Spec"]
         spec_fields = go_fields(layer, spec_type)
     except ERRORS:
-        return obj
+        return obj if status is not None else None
     if pod_list:
         # This projection cannot replace a full spec used for mount declarations.
         try:
@@ -549,11 +563,11 @@ def go_status(layer, address, layout, uid, known, pod_list=False):
                 obj["_host_network"] = bool(flag)
     except ERRORS:
         pass
-    return obj
+    return obj if status is not None or "_declared_containers" in obj else None
 
 
 def go_pods(context, layer, exe, heap, known, pod_list=False):
-    layouts = list(go_layouts(context, layer, exe))
+    layouts = list(go_layouts(context, layer, exe, pod_list))
     if not layouts or not known:
         return
     pointers = {}
@@ -573,15 +587,18 @@ def go_pods(context, layer, exe, heap, known, pod_list=False):
                     found.append(pod)
             except ERRORS:
                 continue
-        if found and all(
-            p["status"] == found[0]["status"] and p["metadata"] == found[0]["metadata"]
-            for p in found
-        ):
-            if len({p.get("_host_network") for p in found}) != 1:
-                found[0].pop("_host_network", None)
-            if len({p.get("_declared_containers") for p in found}) != 1:
-                found[0].pop("_declared_containers", None)
-            yield found[0]
+        if not found or any(p["metadata"] != found[0]["metadata"] for p in found):
+            continue
+        obj = found[0]
+        for key in ("_host_network", "_declared_containers"):
+            if len({p.get(key) for p in found}) != 1:
+                obj.pop(key, None)
+        if any(p["status"] != obj["status"] for p in found):
+            if "_declared_containers" not in obj:
+                continue
+            obj["status"] = {}
+        if obj["status"] or "_declared_containers" in obj:
+            yield obj
 
 
 def patch_states(states):

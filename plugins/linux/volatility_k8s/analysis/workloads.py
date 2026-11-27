@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 from volatility3.framework import renderers
 from volatility3.framework.objects import utility
-from volatility3.plugins.linux.volatility_k8s import kernel, output
+from volatility3.plugins.linux.volatility_k8s import kernel, output, workload_index
 from volatility3.plugins.linux.volatility_k8s.kernel import vfs
 from volatility3.plugins.linux.volatility_k8s.records import (
     containerd,
@@ -124,7 +124,7 @@ class MetadataInputs:
             frozenset(kinds),
             "process_security_context" in items,
             "pod_details" in items,
-            items == {"workload_attribution"},
+            "workload_attribution" in items,
         )
 
     @property
@@ -354,9 +354,7 @@ def counted_containers(objects):
     return next(iter(latest)) if len(latest) == 1 else None
 
 
-def running_containers(uid, records, attempts, objects, declared):
-    if not records or any(r.owner.status != "workload" for r in records):
-        return None
+def live_container_ids(records):
     live, unreadable = set(), set()
     for record in records:
         cid = record.owner.cid
@@ -368,6 +366,55 @@ def running_containers(uid, records, attempts, objects, declared):
                 live.add(cid)
         except kernel.READ_ERRORS:
             unreadable.add(cid)
+    return live, unreadable - live
+
+
+def partial_container_evidence(partial, index, attempts, observations):
+    """Use broken ancestry only for counts. Never add these tasks to the ownership index."""
+    linked, possible = defaultdict(set), defaultdict(set)
+    live, unreadable = live_container_ids(partial)
+    cids = live | unreadable
+    if not cids:
+        return linked, possible
+
+    claims = defaultdict(set)
+    for record in index.values():
+        if record.owner.cid in cids and record.owner.uid:
+            claims[record.owner.cid].add(record.owner.uid)
+    for uid, cid in attempts:
+        if cid in cids:
+            claims[cid].add(uid)
+    states = defaultdict(set)
+    for uid, objects in observations.items():
+        for obj in objects:
+            if obj.get("_historical"):
+                continue
+            for entry in container_statuses(obj.get("status", {})):
+                cid = full_cid(entry.get("containerID"))
+                if cid in cids:
+                    claims[cid].add(uid)
+                    states[uid, cid].update(entry.get("state", {}))
+    for cid in cids:
+        owners = claims[cid]
+        for uid in owners or {None}:
+            key = uid, cid
+            if (
+                len(owners) == 1
+                and cid in live
+                and key in attempts
+                and states[key] == {"running"}
+            ):
+                linked[uid].add(cid)
+            else:
+                possible[uid].add(cid)
+    return linked, possible
+
+
+def running_containers(uid, records, attempts, objects, declared, linked, possible):
+    if not records or any(r.owner.status != "workload" for r in records):
+        return None
+    live, unreadable = live_container_ids(records)
+    live.update(linked)
     identities = {cid: attempts[uid, cid][0] for cid in live if (uid, cid) in attempts}
     sandboxes = {ident[2] for ident in identities.values()}
     if unreadable - live - sandboxes:
@@ -417,10 +464,14 @@ def running_containers(uid, records, attempts, objects, declared):
         if name in running:  # Two live IDs claim the same logical container.
             return None
         running.add(name)
+    if possible - live - sandboxes and (
+        declared is None or len(running) < len(declared)
+    ):
+        return None
     return len(running)
 
 
-def pod_identity(uid, records, objects, attempts, listing=False):
+def pod_identity(uid, records, objects, attempts, counts=None):
     task_evidence = []
     candidates = []
     evidence_type = "task_cgroup"
@@ -468,13 +519,8 @@ def pod_identity(uid, records, objects, attempts, listing=False):
         "tasks": len(records),
         "evidence": evidence_type,
     }
-    if listing:
-        current = [obj for obj in objects if not obj.get("_historical")]
-        declared = counted_containers(current)
-        summary["declared"] = len(declared) if declared is not None else None
-        summary["running"] = running_containers(
-            uid, records, attempts, current, declared
-        )
+    if counts is not None:
+        summary.update(counts)
     fields = []
     for key, field_name in (
         ("name", "pod_name"),
@@ -538,17 +584,50 @@ class Metadata:
 
     def _pod_identities(self, index, listing=False):
         tasks = defaultdict(list)
+        partial = []
         for record in index.values():
             if record.owner.status == "workload" or record.owner.pod_path:
                 tasks[record.owner.uid].append(record)
-        for uid in sorted(tasks.keys() | self.observations.keys() | self.pods.keys()):
-            objects = self.observations.get(uid, ())
-            if not objects and uid in self.pods:
-                objects = [self.pods[uid]]
-            if objects or uid in tasks:
-                yield pod_identity(
-                    uid, tasks.get(uid, ()), objects, self.attempts, listing
+            elif (
+                listing
+                and record.owner.cid
+                and any(
+                    workload_index.CONTAINER.fullmatch(part)
+                    for path in record.paths
+                    if path.address and path.error
+                    for part in path.path.split("/")
                 )
+            ):
+                partial.append(record)
+        observations = dict(self.observations)
+        for uid, obj in self.pods.items():
+            if not observations.get(uid):
+                observations[uid] = (obj,)
+        if listing:
+            linked, possible = partial_container_evidence(
+                partial, index, self.attempts, observations
+            )
+        for uid in sorted(tasks.keys() | observations.keys()):
+            objects = observations.get(uid, ())
+            if objects or uid in tasks:
+                records = tasks.get(uid, ())
+                counts = None
+                if listing:
+                    current = [obj for obj in objects if not obj.get("_historical")]
+                    declared = counted_containers(current)
+                    counts = {
+                        "declared": len(declared) if declared is not None else None,
+                        "running": running_containers(
+                            uid,
+                            records,
+                            self.attempts,
+                            current,
+                            declared,
+                            linked[uid],
+                            possible[uid] | possible[None],
+                        ),
+                    }
+                yield pod_identity(uid, records, objects, self.attempts, counts)
 
     def pod_rows(self, index, listing=False):
         """Emit one inventory row per UID with its task or Pod object evidence."""
@@ -684,7 +763,13 @@ def resolve_identities(result, candidates, active):
             continue
         # Prefer evidence containing the attempt number when available.
         ident = max(anchored, key=lambda v: (v[6] is not None, bool(v[5])))
-        result.attempts[uid, cid] = (ident, *records[ident])
+        source, location = records[ident]
+        if names and not ident[5]:
+            named = next(v for v in anchored if v[5])
+            sources = identity_locations((records[ident], records[named]))
+            ident = (*ident[:5], named[5], ident[6])
+            source, location = sources["source"], sources["location"]
+        result.attempts[uid, cid] = (ident, source, location)
         if cid != ident[2] and names:
             result.container_names[cid] = next(iter(names))
 
