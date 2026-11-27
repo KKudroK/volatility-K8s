@@ -375,11 +375,17 @@ def live_container_ids(records, *, require_attribution=False):
     return live, uncertain - live
 
 
-def partial_container_evidence(partial, index, attempts, observations):
+def partial_container_evidence(unscoped, index, attempts, observations):
     """Use incomplete or conflicting cgroup evidence only for inventory counts."""
     linked, possible = defaultdict(set), defaultdict(set)
-    live, uncertain = live_container_ids(partial)
-    cids = live | uncertain
+    live, uncertain = live_container_ids(unscoped)
+    unscoped_ids = live | uncertain
+    # A verified Pod path and a separate CID still need the same runtime/status join.
+    scoped_live, _ = live_container_ids(
+        r for r in index.values() if r.owner.pod_path and r.owner.cid
+    )
+    live.update(scoped_live)
+    cids = unscoped_ids | scoped_live
     if not cids:
         return linked, possible
 
@@ -415,7 +421,8 @@ def partial_container_evidence(partial, index, attempts, observations):
                 and states[key] == {"running"}
             ):
                 linked[uid].add(cid)
-            else:
+            elif cid in unscoped_ids:
+                # Pod-scoped uncertainty is already counted with that Pod's tasks.
                 possible[uid].add(cid)
     return linked, possible
 
@@ -592,7 +599,7 @@ class Metadata:
 
     def _pod_identities(self, index, listing=False):
         tasks = defaultdict(list)
-        partial = []
+        unscoped = []
         for record in index.values():
             if record.owner.status == "workload" or record.owner.pod_path:
                 tasks[record.owner.uid].append(record)
@@ -600,14 +607,14 @@ class Metadata:
                 record.owner.conflicting_cids
                 or (record.owner.cid and any(path.error for path in record.paths))
             ):
-                partial.append(record)
+                unscoped.append(record)
         observations = dict(self.observations)
         for uid, obj in self.pods.items():
             if not observations.get(uid):
                 observations[uid] = (obj,)
         if listing:
             linked, possible = partial_container_evidence(
-                partial, index, self.attempts, observations
+                unscoped, index, self.attempts, observations
             )
         for uid in sorted(tasks.keys() | observations.keys()):
             objects = observations.get(uid, ())
