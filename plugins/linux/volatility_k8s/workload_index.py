@@ -30,7 +30,7 @@ class Ownership(NamedTuple):
     pod_path: Optional[cgroups.CgroupPath] = None
 
 
-def pod_component(parts, pos, *, from_root=False):
+def pod_component(parts, pos):
     """Return the observed UID and whether its Kubernetes ancestry was recovered."""
     fs = POD_FS.fullmatch(parts[pos])
     if fs:
@@ -44,22 +44,15 @@ def pod_component(parts, pos, *, from_root=False):
         if not unit:
             return None, False
         root, qos = unit["root"], unit["qos"]
-        parents = [root + ".slice"]
-        if from_root:
-            # A nested systemd slice must have its encoded ancestor slices.
-            prefixes = root.split("-")
-            parents = [
-                "-".join(prefixes[:i]) + ".slice" for i in range(1, len(prefixes) + 1)
-            ]
+        # A nested systemd slice must have its encoded ancestor slices.
+        prefixes = root.split("-")
+        parents = [
+            "-".join(prefixes[:i]) + ".slice" for i in range(1, len(prefixes) + 1)
+        ]
         if qos:
             parents.append(root + qos + ".slice")
         uid = unit["uid"]
-    anchored = (
-        parts[:pos] == ["", *parents]
-        if from_root
-        else parts[max(0, pos - len(parents)) : pos] == parents
-    )
-    return uid.replace("_", "-").lower(), anchored
+    return uid.replace("_", "-").lower(), parts[:pos] == ["", *parents]
 
 
 def attribute(paths):
@@ -73,15 +66,18 @@ def attribute(paths):
             if container:
                 cid = (container[1] or container[2]).lower()
                 cids.add(cid)
-                if parent_uid and path.error is None:
+                if parent_uid:
                     pairs.add((parent_uid, cid))
-            leaf = pos == len(parts) - 1
-            uid, anchored = pod_component(parts, pos, from_root=leaf)
+            uid, anchored = pod_component(parts, pos)
             if uid:
                 uids.add(uid)
-                if leaf and anchored and path.error is None and path.address:
-                    pod_path = path
-            parent_uid = uid if anchored else None
+            # The Pod evidence survives descendants. Only an immediate container
+            # child can pair its ID with this UID on the next iteration.
+            parent_uid = (
+                uid if anchored and path.error is None and path.address else None
+            )
+            if parent_uid:
+                pod_path = path
     uid = next(iter(uids)) if len(uids) == 1 else None
     cid = next(iter(cids)) if len(cids) == 1 else None
     if (uid, cid) in pairs:
