@@ -354,7 +354,7 @@ def counted_containers(objects):
     return next(iter(latest)) if len(latest) == 1 else None
 
 
-def live_container_ids(records):
+def live_container_ids(records, *, require_attribution=False):
     live, uncertain = set(), set()
     for record in records:
         owner = record.owner
@@ -367,11 +367,11 @@ def live_container_ids(records):
             ids = live
         except kernel.READ_ERRORS:
             ids = uncertain
-        if owner.cid:
+        if owner.cid and (not require_attribution or owner.status == "workload"):
             ids.add(owner.cid)
         else:
-            # Liveness cannot resolve which of several IDs owns this task.
-            uncertain.update(owner.conflicting_cids)
+            # None means a possibly live task has no identified container.
+            uncertain.update(owner.conflicting_cids or (owner.cid,))
     return live, uncertain - live
 
 
@@ -421,14 +421,12 @@ def partial_container_evidence(partial, index, attempts, observations):
 
 
 def running_containers(uid, records, attempts, objects, declared, linked, possible):
-    if not records or any(r.owner.status != "workload" for r in records):
+    if not records:
         return None
-    live, unreadable = live_container_ids(records)
+    live, uncertain = live_container_ids(records, require_attribution=True)
     live.update(linked)
     identities = {cid: attempts[uid, cid][0] for cid in live if (uid, cid) in attempts}
     sandboxes = {ident[2] for ident in identities.values()}
-    if unreadable - live - sandboxes:
-        return None
 
     # Status alone can describe an older attempt. Join by the full ID of a
     # live task before using the name or distinguishing app and debug roles.
@@ -474,7 +472,7 @@ def running_containers(uid, records, attempts, objects, declared, linked, possib
         if name in running:  # Two live IDs claim the same logical container.
             return None
         running.add(name)
-    if possible - live - sandboxes and (
+    if (possible | uncertain) - live - sandboxes and (
         declared is None or len(running) < len(declared)
     ):
         return None
