@@ -27,33 +27,44 @@ class Ownership(NamedTuple):
     uid: Optional[str]
     cid: Optional[str]
     reason: Optional[str] = None
+    pod_path: Optional[cgroups.CgroupPath] = None
 
 
-def pod_component(parts, pos):
+def pod_component(parts, pos, *, from_root=False):
     """Return the observed UID and whether its Kubernetes ancestry was recovered."""
     fs = POD_FS.fullmatch(parts[pos])
     if fs:
         parent = parts[pos - 1] if pos else ""
-        anchored = parent == "kubepods" or (
-            pos >= 2
-            and parent in ("besteffort", "burstable")
-            and parts[pos - 2] == "kubepods"
-        )
-        return fs[1].replace("_", "-").lower(), anchored
-    unit = POD_SLICE.fullmatch(parts[pos])
-    if unit:
+        parents = ["kubepods"]
+        if parent in ("besteffort", "burstable"):
+            parents.append(parent)
+        uid = fs[1]
+    else:
+        unit = POD_SLICE.fullmatch(parts[pos])
+        if not unit:
+            return None, False
         root, qos = unit["root"], unit["qos"]
         parents = [root + ".slice"]
+        if from_root:
+            # A nested systemd slice must have its encoded ancestor slices.
+            prefixes = root.split("-")
+            parents = [
+                "-".join(prefixes[:i]) + ".slice" for i in range(1, len(prefixes) + 1)
+            ]
         if qos:
             parents.append(root + qos + ".slice")
-        return unit["uid"].replace("_", "-").lower(), parts[
-            max(0, pos - len(parents)) : pos
-        ] == parents
-    return None, False
+        uid = unit["uid"]
+    anchored = (
+        parts[:pos] == ["", *parents]
+        if from_root
+        else parts[max(0, pos - len(parents)) : pos] == parents
+    )
+    return uid.replace("_", "-").lower(), anchored
 
 
 def attribute(paths):
     uids, cids, pairs = set(), set(), set()
+    pod_path = None
     for path in paths:
         parts = path.path.split("/")
         parent_uid = None
@@ -64,9 +75,12 @@ def attribute(paths):
                 cids.add(cid)
                 if parent_uid and path.error is None:
                     pairs.add((parent_uid, cid))
-            uid, anchored = pod_component(parts, pos)
+            leaf = pos == len(parts) - 1
+            uid, anchored = pod_component(parts, pos, from_root=leaf)
             if uid:
                 uids.add(uid)
+                if leaf and anchored and path.error is None and path.address:
+                    pod_path = path
             parent_uid = uid if anchored else None
     uid = next(iter(uids)) if len(uids) == 1 else None
     cid = next(iter(cids)) if len(cids) == 1 else None
@@ -89,6 +103,7 @@ def attribute(paths):
         uid,
         cid,
         "No unambiguous Pod UID and full container ID on one complete cgroup path",
+        pod_path if uid else None,
     )
 
 

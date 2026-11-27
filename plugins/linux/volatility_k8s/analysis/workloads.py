@@ -333,6 +333,108 @@ def status_rows(uid, active, observations):
                     yield evidence(uid, key, v, obj["_source"], obj["_location"], cid)
 
 
+def identity_locations(citations):
+    return {
+        "source": " and ".join(dict.fromkeys(source for source, _ in citations)),
+        "location": ", ".join(dict.fromkeys(location for _, location in citations)),
+    }
+
+
+def pod_identity(uid, records, objects, attempts):
+    task_evidence = []
+    candidates = []
+    evidence_type = "task_cgroup"
+    no_task_reason = None
+    if records:
+        # Cite the attributed task linked to the runtime identity, or one
+        # representative task when no attempt was resolved.
+        witness = None
+        for record in records:
+            if record.owner.pod_path:
+                if not task_evidence:
+                    path = record.owner.pod_path
+                    location = (
+                        f"{record.location}, cgroup VA {path.address:#x}, {path.path}"
+                    )
+                    task_evidence.append(("task cgroup", location))
+            elif not candidates:
+                witness = record
+                attempt = attempts.get((uid, record.owner.cid))
+                if attempt:
+                    ident, source, location = attempt
+                    candidates.append(
+                        ({"namespace": ident[3], "name": ident[4]}, source, location)
+                    )
+        if witness:
+            task_evidence.append(("task cgroup", witness.location))
+    else:
+        historical = all(obj.get("_historical") for obj in objects)
+        evidence_type = "historical_metadata_only" if historical else "metadata_only"
+        no_task_reason = (
+            "Historical Pod object with no attributed task"
+            if historical
+            else "Pod object with no attributed task"
+        )
+    if not candidates:
+        candidates = [
+            (obj["metadata"], obj["_source"], obj["_location"]) for obj in objects
+        ]
+
+    uid_evidence = task_evidence or [(candidates[0][1], candidates[0][2])]
+    citations = list(task_evidence)
+    summary = {
+        "namespace": None,
+        "name": None,
+        "tasks": len(records),
+        "evidence": evidence_type,
+    }
+    fields = []
+    for key, field_name in (
+        ("name", "pod_name"),
+        ("namespace", "kubernetes_namespace"),
+    ):
+        observations = {}
+        for metadata, source, location in candidates:
+            if metadata.get(key):
+                observations.setdefault(metadata[key], (source, location))
+        citations.extend(observations.values())
+        if len(observations) == 1:
+            summary[key] = next(iter(observations))
+            status, reason = "observed", no_task_reason
+        elif observations:
+            status, reason = "ambiguous", f"Pod objects disagree on {key} for this UID"
+        else:
+            status, reason = "partial", f"No {key} recovered for this UID"
+        field_sources = task_evidence + list(observations.values())
+        fields.append(
+            evidence(
+                uid,
+                field_name,
+                summary[key],
+                status=status,
+                reason=reason,
+                **identity_locations(field_sources or uid_evidence),
+            )
+        )
+
+    least_certain = max(
+        fields, key=lambda r: ("observed", "partial", "ambiguous").index(r.status)
+    )
+    reason = least_certain.reason
+    if all(row.status == "partial" for row in fields):
+        reason = "No namespace/name recovered for this UID"
+    inventory = evidence(
+        uid,
+        "pod",
+        json.dumps(summary),
+        item="workload_attribution",
+        status=least_certain.status,
+        reason=reason,
+        **identity_locations(citations or uid_evidence),
+    )
+    return inventory, fields
+
+
 @dataclass
 class Metadata:
     pods: dict = field(default_factory=dict)
@@ -350,95 +452,19 @@ class Metadata:
     def _pod_identities(self, index):
         tasks = defaultdict(list)
         for record in index.values():
-            if record.owner.status == "workload":
+            if record.owner.status == "workload" or record.owner.pod_path:
                 tasks[record.owner.uid].append(record)
         for uid in sorted(tasks.keys() | self.observations.keys() | self.pods.keys()):
-            records = tasks.get(uid, ())
             objects = self.observations.get(uid, ())
             if not objects and uid in self.pods:
                 objects = [self.pods[uid]]
-            if not records and not objects:
-                continue
-
-            names = {}
-            evidence_type = "task_cgroup"
-            sources = {}
-            locations = {}
-            if records:
-                sources["task cgroup"] = None
-                # resolve_identities already requires an active sandbox and one
-                # unambiguous namespace/name. Cite the task linked to this record.
-                for record in records:
-                    attempt = self.attempts.get((uid, record.owner.cid))
-                    if attempt:
-                        ident, source, location = attempt
-                        names[ident[3], ident[4]] = source, location
-                        break
-                locations[record.location] = None
-            else:
-                evidence_type = (
-                    "historical_metadata_only"
-                    if all(obj.get("_historical") for obj in objects)
-                    else "metadata_only"
-                )
-            if not names:
-                for obj in objects:
-                    meta = obj["metadata"]
-                    if meta.get("namespace") and meta.get("name"):
-                        names.setdefault(
-                            (meta["namespace"], meta["name"]),
-                            (obj["_source"], obj["_location"]),
-                        )
-            for source, location in names.values():
-                sources[source] = None
-                locations[location] = None
-            if not records and not names:
-                sources[objects[0]["_source"]] = None
-                locations[objects[0]["_location"]] = None
-            namespace = name = None
-            status, reason = "observed", None
-            if len(names) == 1:
-                namespace, name = next(iter(names))
-            elif names:
-                status, reason = (
-                    "ambiguous",
-                    "Pod objects disagree on namespace/name for this UID",
-                )
-            else:
-                status, reason = "partial", "No namespace/name recovered for this UID"
-            if not records and not reason:
-                reason = (
-                    "Historical Pod object with no attributed task"
-                    if evidence_type == "historical_metadata_only"
-                    else "Pod object with no attributed task"
-                )
-            summary = {
-                "namespace": namespace,
-                "name": name,
-                "tasks": len(records),
-                "evidence": evidence_type,
-            }
-            yield (
-                uid,
-                summary,
-                {
-                    "source": " and ".join(sources),
-                    "location": ", ".join(locations),
-                    "status": status,
-                    "reason": reason,
-                },
-            )
+            if objects or uid in tasks:
+                yield pod_identity(uid, tasks.get(uid, ()), objects, self.attempts)
 
     def pod_rows(self, index):
         """Emit one inventory row per UID with its task or Pod object evidence."""
-        for uid, summary, provenance in self._pod_identities(index):
-            yield evidence(
-                uid,
-                "pod",
-                json.dumps(summary),
-                item="workload_attribution",
-                **provenance,
-            )
+        for inventory, _ in self._pod_identities(index):
+            yield inventory
 
     def rows(self, index, items=None):
         details = items is None or "pod_details" in items
@@ -446,11 +472,8 @@ class Metadata:
         if not (details or security):
             return
         if details:
-            for uid, summary, provenance in self._pod_identities(index):
-                yield evidence(uid, "pod_name", summary["name"], **provenance)
-                yield evidence(
-                    uid, "kubernetes_namespace", summary["namespace"], **provenance
-                )
+            for _, fields in self._pod_identities(index):
+                yield from fields
         sandboxes = defaultdict(set)
         owners = defaultdict(set)
         pids = defaultdict(set)
@@ -616,9 +639,12 @@ def kine_resources(files, resources, seen, kinds=kubernetes.KINDS):
 def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInputs()):
     result = Metadata()
     active = defaultdict(set)
+    pod_uids = set()
     for r in index.values():
         if r.owner.status == "workload":
             active[r.owner.uid].add(r.owner.cid)
+        if r.owner.status == "workload" or r.owner.pod_path:
+            pod_uids.add(r.owner.uid)
     runtime = defaultdict(dict)
     resources, seen = [], set()
     dbs = defaultdict(dict)
@@ -685,7 +711,7 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
             if comm == "kubelet" and "Pod" in inputs.kinds:
                 kubelets.append((r.pid, layer, exe, heap))
             for kind, obj, pos in kubernetes.memory_records(
-                context, layer, heap + mapped, comm, active, inputs.kinds
+                context, layer, heap + mapped, comm, pod_uids, inputs.kinds
             ):
                 loc = f"{comm} PID {r.pid}, process VA {pos:#x}"
                 if kind == "cri":
