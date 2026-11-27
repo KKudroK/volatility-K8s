@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 from volatility3.framework import renderers
 from volatility3.framework.objects import utility
-from volatility3.plugins.linux.volatility_k8s import kernel, output, workload_index
+from volatility3.plugins.linux.volatility_k8s import kernel, output
 from volatility3.plugins.linux.volatility_k8s.kernel import vfs
 from volatility3.plugins.linux.volatility_k8s.records import (
     containerd,
@@ -591,13 +591,9 @@ class Metadata:
             elif (
                 listing
                 and record.owner.cid
-                and any(
-                    workload_index.CONTAINER.fullmatch(part)
-                    for path in record.paths
-                    if path.address and path.error
-                    for part in path.path.split("/")
-                )
+                and any(path.error for path in record.paths)
             ):
+                # The full ID and the read failure can come from different controllers.
                 partial.append(record)
         observations = dict(self.observations)
         for uid, obj in self.pods.items():
