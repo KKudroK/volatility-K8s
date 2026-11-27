@@ -1,6 +1,7 @@
 """Decode selected core/v1 and discovery/v1 evidence from bounded memory reads."""
 
 import json
+import re
 import struct
 from collections import defaultdict
 
@@ -105,7 +106,7 @@ REF = {"kind": 1, "namespace": 2, "name": 3, "uid": 4}
 
 
 def container_spec(c):
-    record = strings(c, {"name": 1, "image": 2})
+    record = strings(c, {"name": 1, "image": 2, "restartPolicy": 24})
     mounts = []
     for mount in children(c, 9):
         m = strings(mount, {"name": 1, "mountPath": 3, "subPath": 4, "subPathExpr": 6})
@@ -436,7 +437,47 @@ def go_container_statuses(layer, base_status, field):
     return states
 
 
-def go_status(layer, address, layout, uid, known):
+def declared_container_names(spec):
+    """Return names of app containers and restartable init containers in a PodSpec."""
+    if not spec.get("containers"):
+        return None
+    counted, seen = [], set()
+    for group in ("containers", "initContainers"):
+        for c in spec.get(group, ()):
+            name = c.get("name", "")
+            if (
+                not re.fullmatch(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?", name)
+                or name in seen
+            ):
+                return None
+            seen.add(name)
+            policy = c.get("restartPolicy")
+            if policy not in (None, "Always", "OnFailure", "Never"):
+                return None
+            if group == "containers" or policy == "Always":
+                counted.append(name)
+    return tuple(sorted(counted))
+
+
+def go_container_names(layer, base, layout):
+    spec = {}
+    for field, key in (
+        ("Containers", "containers"),
+        ("InitContainers", "initContainers"),
+    ):
+        group = []
+        for addr, fields in go_slices(layer, base, layout[field]):
+            c = {"name": go_string(layer, addr + fields["Name"][1], 63)}
+            if field == "InitContainers" and "RestartPolicy" in fields:
+                ptr = qword(layer, addr + fields["RestartPolicy"][1])
+                if ptr:
+                    c["restartPolicy"] = go_string(layer, ptr, 16)
+            group.append(c)
+        spec[key] = group
+    return declared_container_names(spec)
+
+
+def go_status(layer, address, layout, uid, known, pod_list=False):
     desc, pod, meta, st = layout
     m = address - meta["UID"][1]
     base = m - pod["ObjectMeta"][1]
@@ -485,7 +526,19 @@ def go_status(layer, address, layout, uid, known):
     }
     try:
         spec_type, spec_offset = pod["Spec"]
-        flag_type, flag_offset = go_fields(layer, spec_type)["HostNetwork"]
+        spec_fields = go_fields(layer, spec_type)
+    except ERRORS:
+        return obj
+    if pod_list:
+        # This projection cannot replace a full spec used for mount declarations.
+        try:
+            names = go_container_names(layer, base + spec_offset, spec_fields)
+            if names is not None:
+                obj["_declared_containers"] = names
+        except ERRORS:
+            pass
+    try:
+        flag_type, flag_offset = spec_fields["HostNetwork"]
         # internal/abi.Type has Kind at byte 23 on the 64-bit Go layout read
         # above. A reflected one-byte Bool field may hold only 0 or 1.
         if flag_offset < qword(layer, spec_type) and (
@@ -499,7 +552,7 @@ def go_status(layer, address, layout, uid, known):
     return obj
 
 
-def go_pods(context, layer, exe, heap, known):
+def go_pods(context, layer, exe, heap, known, pod_list=False):
     layouts = list(go_layouts(context, layer, exe))
     if not layouts or not known:
         return
@@ -515,7 +568,7 @@ def go_pods(context, layer, exe, heap, known):
         found = []
         for layout in layouts:
             try:
-                pod = go_status(layer, addr, layout, uid, known[uid])
+                pod = go_status(layer, addr, layout, uid, known[uid], pod_list)
                 if pod:
                     found.append(pod)
             except ERRORS:
@@ -526,6 +579,8 @@ def go_pods(context, layer, exe, heap, known):
         ):
             if len({p.get("_host_network") for p in found}) != 1:
                 found[0].pop("_host_network", None)
+            if len({p.get("_declared_containers") for p in found}) != 1:
+                found[0].pop("_declared_containers", None)
             yield found[0]
 
 

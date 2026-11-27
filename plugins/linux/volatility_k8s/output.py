@@ -24,39 +24,30 @@ class EvidenceRow(NamedTuple):
 
 
 def pod_grid(rows, pod=None) -> renderers.TreeGrid:
-    """Present the same Pod summaries as columns when only the list was requested."""
+    """Render the compact Pod list with independently recoverable counts."""
 
     def values():
         for row in rows:
             if pod is not None and pod != row.pod_uid:
                 continue
             summary = json.loads(row.text_value)
+            counts = [summary[key] for key in ("running", "declared")]
             yield (
                 0,
                 (
+                    row.pod_uid,
                     summary["namespace"] or renderers.UnreadableValue(),
                     summary["name"] or renderers.UnreadableValue(),
-                    row.pod_uid,
-                    summary["tasks"],
-                    summary["evidence"],
-                    row.status,
-                    row.source,
-                    row.location,
-                    row.reason,
+                    "/".join("?" if n is None else str(n) for n in counts),
                 ),
             )
 
     return renderers.TreeGrid(
         [
-            ("Namespace", str),
-            ("Name", str),
             ("PodUID", str),
-            ("ObservedTasks", int),
-            ("Evidence", str),
-            ("EvidenceStatus", str),
-            ("Source", str),
-            ("Location", str),
-            ("Reason", str),
+            ("Namespace", str),
+            ("PodName", str),
+            ("Containers", str),
         ],
         values(),
     )

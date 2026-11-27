@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 from volatility3.framework import renderers
 from volatility3.framework.objects import utility
-from volatility3.plugins.linux.volatility_k8s import output
+from volatility3.plugins.linux.volatility_k8s import kernel, output
 from volatility3.plugins.linux.volatility_k8s.kernel import vfs
 from volatility3.plugins.linux.volatility_k8s.records import (
     containerd,
@@ -103,6 +103,7 @@ class MetadataInputs:
     kinds: frozenset = frozenset(kubernetes.KINDS)
     security: bool = True
     statuses: bool = True
+    pod_list: bool = False
 
     @classmethod
     def for_items(cls, items):
@@ -123,6 +124,7 @@ class MetadataInputs:
             frozenset(kinds),
             "process_security_context" in items,
             "pod_details" in items,
+            items == {"workload_attribution"},
         )
 
     @property
@@ -340,7 +342,85 @@ def identity_locations(citations):
     }
 
 
-def pod_identity(uid, records, objects, attempts):
+def counted_containers(objects):
+    specs = []
+    for obj in objects:
+        names = obj.get("_declared_containers")
+        if names is None:
+            names = kubernetes.declared_container_names(obj.get("spec", {}))
+        if names is not None:
+            specs.append((obj, names))
+    latest = {names for _, names in latest_matches(specs)}
+    return next(iter(latest)) if len(latest) == 1 else None
+
+
+def running_containers(uid, records, attempts, objects, declared):
+    if not records or any(r.owner.status != "workload" for r in records):
+        return None
+    live, unreadable = set(), set()
+    for record in records:
+        cid = record.owner.cid
+        try:
+            if (
+                not int(record.task.exit_state)
+                or int(record.task.signal.live.counter) > 0
+            ):
+                live.add(cid)
+        except kernel.READ_ERRORS:
+            unreadable.add(cid)
+    identities = {cid: attempts[uid, cid][0] for cid in live if (uid, cid) in attempts}
+    sandboxes = {ident[2] for ident in identities.values()}
+    if unreadable - live - sandboxes:
+        return None
+
+    # Status alone can describe an older attempt. Join by the full ID of a
+    # live task before using the name or distinguishing app and debug roles.
+    roles = defaultdict(set)
+    auxiliary = set()
+    for obj in objects:
+        spec = obj.get("spec", {})
+        for group in ("initContainers", "ephemeralContainers"):
+            auxiliary.update(c["name"] for c in spec.get(group, ()) if c.get("name"))
+        for group in kubernetes.STATUS_LISTS:
+            for c in obj.get("status", {}).get(group, ()):
+                cid = full_cid(c.get("containerID"))
+                if (
+                    cid in live
+                    and isinstance(c.get("name"), str)
+                    and c["name"]
+                    and set(c.get("state", {})) == {"running"}
+                ):
+                    roles[cid].add((c["name"], group))
+
+    running = set()
+    for cid in live - sandboxes:
+        names = {name for name, _ in roles[cid]}
+        if cid in identities and identities[cid][5]:
+            names.add(identities[cid][5])
+        if len(names) != 1:
+            return None
+        name = next(iter(names))
+        groups = {group for _, group in roles[cid]}
+        if len(groups) > 1:
+            return None
+        if declared is None:
+            if groups == {"ephemeralContainerStatuses"}:
+                continue
+            if groups != {"containerStatuses"}:
+                return None
+        elif name not in declared:
+            if groups == {"containerStatuses"} or not (groups or name in auxiliary):
+                return None
+            continue
+        elif groups == {"ephemeralContainerStatuses"}:
+            return None
+        if name in running:  # Two live IDs claim the same logical container.
+            return None
+        running.add(name)
+    return len(running)
+
+
+def pod_identity(uid, records, objects, attempts, listing=False):
     task_evidence = []
     candidates = []
     evidence_type = "task_cgroup"
@@ -388,6 +468,13 @@ def pod_identity(uid, records, objects, attempts):
         "tasks": len(records),
         "evidence": evidence_type,
     }
+    if listing:
+        current = [obj for obj in objects if not obj.get("_historical")]
+        declared = counted_containers(current)
+        summary["declared"] = len(declared) if declared is not None else None
+        summary["running"] = running_containers(
+            uid, records, attempts, current, declared
+        )
     fields = []
     for key, field_name in (
         ("name", "pod_name"),
@@ -449,7 +536,7 @@ class Metadata:
     declarations: dict = field(default_factory=dict)
     observations: dict = field(default_factory=lambda: defaultdict(list))
 
-    def _pod_identities(self, index):
+    def _pod_identities(self, index, listing=False):
         tasks = defaultdict(list)
         for record in index.values():
             if record.owner.status == "workload" or record.owner.pod_path:
@@ -459,11 +546,13 @@ class Metadata:
             if not objects and uid in self.pods:
                 objects = [self.pods[uid]]
             if objects or uid in tasks:
-                yield pod_identity(uid, tasks.get(uid, ()), objects, self.attempts)
+                yield pod_identity(
+                    uid, tasks.get(uid, ()), objects, self.attempts, listing
+                )
 
-    def pod_rows(self, index):
+    def pod_rows(self, index, listing=False):
         """Emit one inventory row per UID with its task or Pod object evidence."""
-        for inventory, _ in self._pod_identities(index):
+        for inventory, _ in self._pod_identities(index, listing):
             yield inventory
 
     def rows(self, index, items=None):
@@ -726,7 +815,9 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
             continue
     resolve_identities(result, runtime, active)
     for pid, layer, exe, heap in kubelets:
-        for obj in kubernetes.go_pods(context, layer, exe, heap, result.names):
+        for obj in kubernetes.go_pods(
+            context, layer, exe, heap, result.names, inputs.pod_list
+        ):
             location = f"kubelet PID {pid}, " + obj.pop("_location")
             accept_resource(obj, obj.pop("_source"), location, resources, seen)
     latest = {}
