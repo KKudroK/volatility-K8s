@@ -355,32 +355,42 @@ def counted_containers(objects):
 
 
 def live_container_ids(records):
-    live, unreadable = set(), set()
+    live, uncertain = set(), set()
     for record in records:
-        cid = record.owner.cid
+        owner = record.owner
         try:
             if (
-                not int(record.task.exit_state)
-                or int(record.task.signal.live.counter) > 0
+                int(record.task.exit_state)
+                and int(record.task.signal.live.counter) <= 0
             ):
-                live.add(cid)
+                continue
+            ids = live
         except kernel.READ_ERRORS:
-            unreadable.add(cid)
-    return live, unreadable - live
+            ids = uncertain
+        if owner.cid:
+            ids.add(owner.cid)
+        else:
+            # Liveness cannot resolve which of several IDs owns this task.
+            uncertain.update(owner.conflicting_cids)
+    return live, uncertain - live
 
 
 def partial_container_evidence(partial, index, attempts, observations):
-    """Use broken ancestry only for counts. Never add these tasks to the ownership index."""
+    """Use incomplete or conflicting cgroup evidence only for inventory counts."""
     linked, possible = defaultdict(set), defaultdict(set)
-    live, unreadable = live_container_ids(partial)
-    cids = live | unreadable
+    live, uncertain = live_container_ids(partial)
+    cids = live | uncertain
     if not cids:
         return linked, possible
 
     claims = defaultdict(set)
     for record in index.values():
-        if record.owner.cid in cids and record.owner.uid:
-            claims[record.owner.cid].add(record.owner.uid)
+        owner = record.owner
+        if not owner.uid:
+            continue
+        for cid in owner.conflicting_cids or (owner.cid,):
+            if cid in cids:
+                claims[cid].add(owner.uid)
     for uid, cid in attempts:
         if cid in cids:
             claims[cid].add(uid)
@@ -588,12 +598,10 @@ class Metadata:
         for record in index.values():
             if record.owner.status == "workload" or record.owner.pod_path:
                 tasks[record.owner.uid].append(record)
-            elif (
-                listing
-                and record.owner.cid
-                and any(path.error for path in record.paths)
+            elif listing and (
+                record.owner.conflicting_cids
+                or (record.owner.cid and any(path.error for path in record.paths))
             ):
-                # The full ID and the read failure can come from different controllers.
                 partial.append(record)
         observations = dict(self.observations)
         for uid, obj in self.pods.items():
