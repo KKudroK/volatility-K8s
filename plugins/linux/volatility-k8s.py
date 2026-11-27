@@ -27,7 +27,7 @@ from volatility3.plugins.linux.volatility_k8s.kernel import (
 FEATURES = {
     "get_pods": (
         "workload_attribution",
-        "List Pod UID, namespace, name and running/declared container counts",
+        "List Pod processes with Pod UID, namespace, Pod name, container ID, host PID and comm",
     ),
     "describe_pods": (
         "pod_details",
@@ -80,7 +80,7 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
     """Recover Kubernetes workload evidence. Combine feature flags or omit them for the full report."""
 
     _required_framework_version = (2, 13, 0)
-    _version = (0, 5, 0)
+    _version = (0, 6, 0)
 
     @classmethod
     def get_requirements(cls):
@@ -159,6 +159,9 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
             catalog.metadata_files(inputs.matches_file),
             inputs=inputs,
         )
+        if items == {"workload_attribution"}:
+            yield from metadata.pod_process_rows(index, self.config.get("pod"))
+            return
         if "workload_attribution" in items:
             yield from metadata.pod_rows(index, inputs.pod_list)
         if items & {"pod_details", "process_security_context"}:
@@ -181,5 +184,5 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
         items = {item for flag, (item, _) in FEATURES.items() if self.config.get(flag)}
         pod = self.config.get("pod")
         if items == {"workload_attribution"}:
-            return output.pod_grid(self._rows(items), pod)
+            return output.pod_grid(self._rows(items))
         return output.tree_grid(self._rows(items or ALL_ITEMS), pod)

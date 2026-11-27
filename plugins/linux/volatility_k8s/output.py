@@ -1,6 +1,5 @@
 """Typed evidence rows shared by the workload analyses."""
 
-import json
 from typing import NamedTuple, Union
 
 from volatility3.framework import interfaces, renderers
@@ -23,31 +22,36 @@ class EvidenceRow(NamedTuple):
     reason: TextValue = renderers.NotApplicableValue()
 
 
-def pod_grid(rows, pod=None) -> renderers.TreeGrid:
-    """Render the compact Pod list with independently recoverable counts."""
+class _ShortID(str):
+    """Format compactly for the CLI while preserving the full ID in the grid."""
 
+    def __format__(self, spec):
+        return format(self[:4] + "...", spec)
+
+
+def pod_grid(rows) -> renderers.TreeGrid:
     def values():
-        for row in rows:
-            if pod is not None and pod != row.pod_uid:
-                continue
-            summary = json.loads(row.text_value)
-            counts = [summary[key] for key in ("running", "declared")]
+        for uid, namespace, name, cid, pid, comm in rows:
             yield (
                 0,
                 (
-                    row.pod_uid,
-                    summary["namespace"] or renderers.UnreadableValue(),
-                    summary["name"] or renderers.UnreadableValue(),
-                    "/".join("?" if n is None else str(n) for n in counts),
+                    _ShortID(uid),
+                    namespace,
+                    name,
+                    _ShortID(cid) if isinstance(cid, str) else cid,
+                    pid,
+                    comm,
                 ),
             )
 
     return renderers.TreeGrid(
         [
-            ("PodUID", str),
-            ("Namespace", str),
-            ("PodName", str),
-            ("Containers", str),
+            ("POD UID", str),
+            ("NAMESPACE", str),
+            ("POD NAME", str),
+            ("CONTAINER ID", str),
+            ("PID", int),
+            ("COMM", str),
         ],
         values(),
     )

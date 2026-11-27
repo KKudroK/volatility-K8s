@@ -16,6 +16,16 @@ from volatility3.plugins.linux.volatility_k8s.records import (
 )
 
 
+def comm_row(record):
+    return record.read(
+        "workload_attribution",
+        "comm",
+        "task_struct.comm",
+        record.location,
+        lambda: utility.array_to_string(record.task.comm),
+    )
+
+
 def rows(record):
     item = "workload_attribution"
     owner = record.owner
@@ -38,13 +48,7 @@ def rows(record):
             "unreadable",
             record.pid_error,
         )
-    yield record.read(
-        item,
-        "comm",
-        "task_struct.comm",
-        record.location,
-        lambda: utility.array_to_string(record.task.comm),
-    )
+    yield comm_row(record)
     for path in record.paths:
         location = (
             f"{record.location}, cgroup VA {path.address:#x}"
@@ -636,12 +640,34 @@ class Metadata:
                             possible[uid] | possible[None],
                         ),
                     }
-                yield pod_identity(uid, records, objects, self.attempts, counts)
+                inventory, fields = pod_identity(
+                    uid, records, objects, self.attempts, counts
+                )
+                yield records, inventory, fields
 
     def pod_rows(self, index, listing=False):
         """Emit one inventory row per UID with its task or Pod object evidence."""
-        for inventory, _ in self._pod_identities(index, listing):
+        for _, inventory, _ in self._pod_identities(index, listing):
             yield inventory
+
+    def pod_process_rows(self, index, pod=None):
+        """Link each observed process to the identity recovered for its Pod UID."""
+        for records, inventory, (name, namespace) in self._pod_identities(index):
+            uid = inventory.pod_uid
+            if pod is not None and pod != uid:
+                continue
+            for record in sorted(
+                records, key=lambda r: r.pid if isinstance(r.pid, int) else float("inf")
+            ):
+                comm = comm_row(record)
+                yield (
+                    uid,
+                    namespace.text_value,
+                    name.text_value,
+                    comm.container_id,
+                    record.pid,
+                    comm.text_value,
+                )
 
     def rows(self, index, items=None):
         details = items is None or "pod_details" in items
@@ -649,7 +675,7 @@ class Metadata:
         if not (details or security):
             return
         if details:
-            for _, fields in self._pod_identities(index):
+            for _, _, fields in self._pod_identities(index):
                 yield from fields
         sandboxes = defaultdict(set)
         owners = defaultdict(set)
