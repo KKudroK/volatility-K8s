@@ -75,8 +75,10 @@ def lineage(context, record):
         )
 
 
-def fd_rows(record, files):
+def fd_rows(record, files, items=None):
     for fd in files.entries:
+        if items is not None and fd.item not in items:
+            continue
         location = f"{record.location}, FD {fd.number}, file VA {int(fd.file):#x}"
         yield record.row(fd.item, "fd", fd.number, "files_struct.fdt", location)
         yield record.row(
@@ -113,7 +115,7 @@ def fd_rows(record, files):
             yield storage.path_row(
                 record, fd.item, "path", fd.path, "file.f_path", location, fd.path_error
             )
-    if files.error:
+    if files.error and (items is None or "process_lineage" in items):
         yield record.row(
             "process_lineage",
             "fd_table",

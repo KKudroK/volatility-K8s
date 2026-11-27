@@ -88,7 +88,10 @@ def snapshot(db, wal):
     return image
 
 
-def records(db, wal):
+def records(db, wal, kinds=PREFIXES):
+    prefixes = [prefix + "*" for kind, prefix in PREFIXES.items() if kind in kinds]
+    if not prefixes:
+        return
     image = snapshot(db, wal)
     if not image:
         return
@@ -105,14 +108,14 @@ def records(db, wal):
                 ).fetchone()
                 if not schema or not schema[0].upper().startswith("CREATE TABLE"):
                     return
+                # A cached secondary index can omit rows present in the Kine table.
                 sql = (
-                    "SELECT id, name, CASE WHEN deleted=0 THEN value END FROM kine WHERE "
-                    + " OR ".join("name GLOB ?" for _ in PREFIXES)
+                    "SELECT id, name, CASE WHEN deleted=0 THEN value END "
+                    "FROM kine NOT INDEXED WHERE "
+                    + " OR ".join("name GLOB ?" for _ in prefixes)
                     + " ORDER BY id"
                 )
-                for rev, key, data in conn.execute(
-                    sql, [p + "*" for p in PREFIXES.values()]
-                ):
+                for rev, key, data in conn.execute(sql, prefixes):
                     if (
                         isinstance(rev, int)
                         and isinstance(key, str)

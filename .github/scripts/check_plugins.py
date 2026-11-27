@@ -12,6 +12,22 @@ from volatility3.framework import contexts
 from volatility3.framework.configuration import requirements
 
 
+FEATURE_SWITCHES = (
+    "get-pods",
+    "describe-pods",
+    "container-process-tree",
+    "pod-isolation",
+    "effective-security-context",
+    "pod-volumes",
+    "pod-file-access",
+    "recover-pod-files",
+    "pod-network",
+    "pod-sockets",
+    "service-dns",
+    "service-backends",
+)
+
+
 def main():
     root = Path("plugins").resolve()
     plugins.__path__.insert(0, str(root))
@@ -69,6 +85,9 @@ def main():
     options = help_text.partition("\noptions:\n")[2].split("\n\n", 1)[0]
     if not re.search(r"^  --pod(?:[ =\t]|$)", options, re.MULTILINE):
         raise RuntimeError(f"{name} help does not declare --pod")
+    for switch in FEATURE_SWITCHES:
+        if not re.search(rf"^  --{switch}(?:  |$)", options, re.MULTILINE):
+            raise RuntimeError(f"{name} help does not declare --{switch} as a flag")
     print(f"Checked {len(modules)} modules and 1 CLI plugin: {name}.")
 
 
