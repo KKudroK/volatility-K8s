@@ -47,6 +47,9 @@ def _launch_root(args):
         name, equals, value = arg.partition("=")
         if not name.startswith("-") or name in ("-", "--", "-h", "--help", "--version"):
             return None
+        if name.startswith("--"):
+            # kubelet applies WordSepNormalizeFunc to long option names.
+            name = name.replace("_", "-")
         if name in _BOOL_FLAGS:
             # pflag uses true for a bare BoolVar and leaves the next token alone.
             if not equals:
@@ -73,12 +76,6 @@ def _launch_root(args):
                 return None
             root = value
         elif name == "--cgroup-driver" and value != "cgroupfs":
-            return None
-        elif "_" in name and name.replace("_", "-") in (
-            "--cgroup-root",
-            "--cgroup-driver",
-            "--cgroups-per-qos",
-        ):
             return None
     return root
 
