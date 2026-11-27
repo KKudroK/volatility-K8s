@@ -94,6 +94,49 @@ def is_metadata_path(path):
     )
 
 
+def is_oci_config_path(path):
+    return path.endswith("/config.json") and is_metadata_path(path)
+
+
+@dataclass(frozen=True)
+class MetadataInputs:
+    kinds: frozenset = frozenset(kubernetes.KINDS)
+    security: bool = True
+    statuses: bool = True
+
+    @classmethod
+    def for_items(cls, items):
+        kinds = set()
+        if items & {"volume_mapping", "storage_access", "file_recovery"}:
+            kinds.update(("Pod", "PersistentVolume", "PersistentVolumeClaim"))
+        if items & {"workload_attribution", "pod_details", "pod_network_topology"}:
+            kinds.add("Pod")
+        if items & {
+            "socket_connections",
+            "dns_service_discovery",
+            "service_traffic_path",
+        }:
+            kinds.add("Service")
+        if "service_traffic_path" in items:
+            kinds.add("EndpointSlice")
+        return cls(
+            frozenset(kinds),
+            "process_security_context" in items,
+            "pod_details" in items,
+        )
+
+    @property
+    def runtime(self):
+        return self.security or "Pod" in self.kinds
+
+    def matches_file(self, path):
+        if path.endswith(SQLITE_SUFFIXES):
+            return bool(self.kinds)
+        if not self.runtime:
+            return False
+        return is_metadata_path(path) if self.statuses else is_oci_config_path(path)
+
+
 def evidence(
     uid,
     field,
@@ -290,6 +333,108 @@ def status_rows(uid, active, observations):
                     yield evidence(uid, key, v, obj["_source"], obj["_location"], cid)
 
 
+def identity_locations(citations):
+    return {
+        "source": " and ".join(dict.fromkeys(source for source, _ in citations)),
+        "location": ", ".join(dict.fromkeys(location for _, location in citations)),
+    }
+
+
+def pod_identity(uid, records, objects, attempts):
+    task_evidence = []
+    candidates = []
+    evidence_type = "task_cgroup"
+    no_task_reason = None
+    if records:
+        # Cite the attributed task linked to the runtime identity, or one
+        # representative task when no attempt was resolved.
+        witness = None
+        for record in records:
+            if record.owner.pod_path:
+                if not task_evidence:
+                    path = record.owner.pod_path
+                    location = (
+                        f"{record.location}, cgroup VA {path.address:#x}, {path.path}"
+                    )
+                    task_evidence.append(("task cgroup", location))
+            elif not candidates:
+                witness = record
+                attempt = attempts.get((uid, record.owner.cid))
+                if attempt:
+                    ident, source, location = attempt
+                    candidates.append(
+                        ({"namespace": ident[3], "name": ident[4]}, source, location)
+                    )
+        if witness:
+            task_evidence.append(("task cgroup", witness.location))
+    else:
+        historical = all(obj.get("_historical") for obj in objects)
+        evidence_type = "historical_metadata_only" if historical else "metadata_only"
+        no_task_reason = (
+            "Historical Pod object with no attributed task"
+            if historical
+            else "Pod object with no attributed task"
+        )
+    if not candidates:
+        candidates = [
+            (obj["metadata"], obj["_source"], obj["_location"]) for obj in objects
+        ]
+
+    uid_evidence = task_evidence or [(candidates[0][1], candidates[0][2])]
+    citations = list(task_evidence)
+    summary = {
+        "namespace": None,
+        "name": None,
+        "tasks": len(records),
+        "evidence": evidence_type,
+    }
+    fields = []
+    for key, field_name in (
+        ("name", "pod_name"),
+        ("namespace", "kubernetes_namespace"),
+    ):
+        observations = {}
+        for metadata, source, location in candidates:
+            if metadata.get(key):
+                observations.setdefault(metadata[key], (source, location))
+        citations.extend(observations.values())
+        if len(observations) == 1:
+            summary[key] = next(iter(observations))
+            status, reason = "observed", no_task_reason
+        elif observations:
+            status, reason = "ambiguous", f"Pod objects disagree on {key} for this UID"
+        else:
+            status, reason = "partial", f"No {key} recovered for this UID"
+        field_sources = task_evidence + list(observations.values())
+        fields.append(
+            evidence(
+                uid,
+                field_name,
+                summary[key],
+                status=status,
+                reason=reason,
+                **identity_locations(field_sources or uid_evidence),
+            )
+        )
+
+    least_certain = max(
+        fields, key=lambda r: ("observed", "partial", "ambiguous").index(r.status)
+    )
+    reason = least_certain.reason
+    if all(row.status == "partial" for row in fields):
+        reason = "No namespace/name recovered for this UID"
+    inventory = evidence(
+        uid,
+        "pod",
+        json.dumps(summary),
+        item="workload_attribution",
+        status=least_certain.status,
+        reason=reason,
+        **identity_locations(citations or uid_evidence),
+    )
+    return inventory, fields
+
+
 @dataclass
 class Metadata:
     pods: dict = field(default_factory=dict)
@@ -304,7 +449,31 @@ class Metadata:
     declarations: dict = field(default_factory=dict)
     observations: dict = field(default_factory=lambda: defaultdict(list))
 
-    def rows(self, index):
+    def _pod_identities(self, index):
+        tasks = defaultdict(list)
+        for record in index.values():
+            if record.owner.status == "workload" or record.owner.pod_path:
+                tasks[record.owner.uid].append(record)
+        for uid in sorted(tasks.keys() | self.observations.keys() | self.pods.keys()):
+            objects = self.observations.get(uid, ())
+            if not objects and uid in self.pods:
+                objects = [self.pods[uid]]
+            if objects or uid in tasks:
+                yield pod_identity(uid, tasks.get(uid, ()), objects, self.attempts)
+
+    def pod_rows(self, index):
+        """Emit one inventory row per UID with its task or Pod object evidence."""
+        for inventory, _ in self._pod_identities(index):
+            yield inventory
+
+    def rows(self, index, items=None):
+        details = items is None or "pod_details" in items
+        security = items is None or "process_security_context" in items
+        if not (details or security):
+            return
+        if details:
+            for _, fields in self._pod_identities(index):
+                yield from fields
         sandboxes = defaultdict(set)
         owners = defaultdict(set)
         pids = defaultdict(set)
@@ -312,49 +481,57 @@ class Metadata:
             uid, cid = r.owner.uid, r.owner.cid
             if r.owner.status != "workload":
                 continue
-            owners[uid].add(cid)
-            pids[uid, cid].add(r.pid)
+            if details:
+                owners[uid].add(cid)
+                pids[uid, cid].add(r.pid)
             ident = self.attempts.get((uid, cid))
             if not ident:
-                yield evidence(
-                    uid,
-                    "runtime_state",
-                    None,
-                    "task cgroup",
-                    r.location,
-                    cid,
-                    r.pid,
-                    status="unknown",
-                    reason="Runtime metadata did not establish this container and sandbox",
-                )
+                if details:
+                    yield evidence(
+                        uid,
+                        "runtime_state",
+                        None,
+                        "task cgroup",
+                        r.location,
+                        cid,
+                        r.pid,
+                        status="unknown",
+                        reason="Runtime metadata did not establish this container and sandbox",
+                    )
                 continue
-            (_, _, sid, ns, name, container, _), src, loc = ident
-            for key, value in [("pod_name", name), ("kubernetes_namespace", ns)]:
-                yield r.row("workload_attribution", key, value, src, loc)
-            sandboxes[uid].add(sid)
+            (_, _, sid, ns, name, _, _), src, loc = ident
+            if items is None:
+                for key, value in [("pod_name", name), ("kubernetes_namespace", ns)]:
+                    yield r.row("workload_attribution", key, value, src, loc)
+            if details:
+                sandboxes[uid].add(sid)
             if cid == sid:
                 continue
-            yield evidence(
-                uid,
-                "running_container_id",
-                cid,
-                src + " and task cgroup",
-                loc + ", " + r.location,
-                cid,
-                r.pid,
-            )
-            declared, config_loc = self.declarations.get(cid, ({}, None))
-            for key, value in declared.items():
+            if details:
                 yield evidence(
                     uid,
-                    key,
-                    value,
-                    "OCI config.json",
-                    config_loc,
+                    "running_container_id",
+                    cid,
+                    src + " and task cgroup",
+                    loc + ", " + r.location,
                     cid,
                     r.pid,
-                    item="process_security_context",
                 )
+            if security:
+                declared, config_loc = self.declarations.get(cid, ({}, None))
+                for key, value in declared.items():
+                    yield evidence(
+                        uid,
+                        key,
+                        value,
+                        "OCI config.json",
+                        config_loc,
+                        cid,
+                        r.pid,
+                        item="process_security_context",
+                    )
+        if not details:
+            return
         for (uid, cid), (ident, src, loc) in self.attempts.items():
             _, _, sid, _, _, container, attempt = ident
             yield evidence(uid, "sandbox_id", sid, src, loc, cid)
@@ -390,7 +567,7 @@ class Metadata:
                         )
         for uid in owners:
             yield from status_rows(
-                uid, owners[uid] - sandboxes[uid], self.observations[uid]
+                uid, owners[uid] - sandboxes[uid], self.observations.get(uid, ())
             )
 
 
@@ -432,7 +609,7 @@ def accept_resource(obj, source, location, resources, seen):
     resources.append(obj)
 
 
-def kine_resources(files, resources, seen):
+def kine_resources(files, resources, seen, kinds=kubernetes.KINDS):
     if "db" not in files:
         return
     db, loc = files["db"]
@@ -440,7 +617,7 @@ def kine_resources(files, resources, seen):
     if wloc and not wal:
         return
     versions, snapshots = {}, []
-    for revision, key, data in kine_sqlite.records(db, wal):
+    for revision, key, data in kine_sqlite.records(db, wal, kinds):
         # A tombstone or unreadable newer value supersedes older decoded rows.
         versions[key] = revision
         obj = kubernetes.decode_envelope(data) if data else None
@@ -459,17 +636,20 @@ def kine_resources(files, resources, seen):
         accept_resource(obj, "Kine committed " + obj["kind"], location, resources, seen)
 
 
-def collect_metadata(context, kernel, index, cached_files):
+def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInputs()):
     result = Metadata()
     active = defaultdict(set)
+    pod_uids = set()
     for r in index.values():
         if r.owner.status == "workload":
             active[r.owner.uid].add(r.owner.cid)
+        if r.owner.status == "workload" or r.owner.pod_path:
+            pod_uids.add(r.owner.uid)
     runtime = defaultdict(dict)
     resources, seen = [], set()
     dbs = defaultdict(dict)
     for _, inode, path in cached_files:
-        if not is_metadata_path(path):
+        if not inputs.matches_file(path):
             continue
         try:
             kfile = path.endswith(SQLITE_SUFFIXES)
@@ -499,33 +679,39 @@ def collect_metadata(context, kernel, index, cached_files):
             else:
                 obj = containerd.oci(data, cid)
                 add_identity(runtime, obj, "OCI config.json", loc)
-                if obj:
-                    result.declarations[cid] = containerd.declared_security(data), loc
+                if obj and inputs.security:
+                    declared = containerd.declared_security(data)
+                    if declared:
+                        result.declarations[cid] = declared, loc
         except kubernetes.ERRORS:
             continue
+    need_runtime = "Pod" in inputs.kinds or bool(result.declarations)
+    if not inputs.kinds and not need_runtime:
+        return result
     for files in dbs.values():
-        kine_resources(files, resources, seen)
+        kine_resources(files, resources, seen, inputs.kinds)
+    processes = (
+        {"kubelet", "kube-apiserver", "kube-proxy", "coredns"}
+        if inputs.kinds
+        else set()
+    )
+    if need_runtime:
+        processes.add("containerd")
     kubelets = []
     for r in index.values():
         try:
             comm = utility.array_to_string(r.task.comm)
-            if comm not in (
-                "containerd",
-                "kubelet",
-                "kube-apiserver",
-                "kube-proxy",
-                "coredns",
-            ):
+            if comm not in processes:
                 continue
             name = r.task.add_process_layer()
             if not name:
                 continue
             layer = context.layers[name]
             heap, exe, mapped = kubernetes.memory_sections(context, r.task, layer)
-            if comm == "kubelet":
+            if comm == "kubelet" and "Pod" in inputs.kinds:
                 kubelets.append((r.pid, layer, exe, heap))
             for kind, obj, pos in kubernetes.memory_records(
-                context, layer, heap + mapped, comm, active
+                context, layer, heap + mapped, comm, pod_uids, inputs.kinds
             ):
                 loc = f"{comm} PID {r.pid}, process VA {pos:#x}"
                 if kind == "cri":
@@ -548,10 +734,8 @@ def collect_metadata(context, kernel, index, cached_files):
         uid = obj["metadata"]["uid"]
         kind = obj["kind"]
         if kind == "Pod":
-            if uid not in active:
-                continue
             result.observations[uid].append(obj)
-            if "spec" not in obj:
+            if uid not in active or "spec" not in obj:
                 continue
         if obj.get("_historical"):
             continue

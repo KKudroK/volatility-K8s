@@ -277,7 +277,7 @@ class Observations:
                         bound_owners[pair].add(owner)
                 self.mounts[address].append((m, data))
                 mount_owners[m.sb, m.root_dentry].add(owner)
-            for fd in files[address].entries:
+            for fd in files[address].entries if files is not None else ():
                 if not stat.S_ISREG(fd.mode):
                     continue
                 try:
@@ -323,55 +323,63 @@ class Observations:
                 if m:
                     data.update(mount_holders(address, m))
 
-    def rows(self, index, catalog):
+    def rows(self, index, catalog, items=None):
         for address, record in index.items():
-            if address in catalog.errors:
-                yield record.row(
-                    "volume_mapping",
-                    "mounts",
-                    None,
-                    "task mount namespace",
-                    record.location,
-                    "unreadable",
-                    catalog.errors[address],
-                )
-            tree = catalog.by_task.get(address)
-            if tree and tree.incomplete and record.owner.status == "workload":
-                for m in tree.mounts.values():
-                    if m.info:
-                        yield record.row(
-                            "volume_mapping",
-                            "namespace_mount_id",
-                            int(m.info.mnt_id),
-                            "mount namespace",
-                            f"mount VA {m.address:#x}",
-                            "partial",
-                            tree.incomplete,
-                        )
-            for m, data in self.mounts.get(address, ()):
-                yield record.row(
-                    "volume_mapping",
-                    "mount",
-                    json.dumps(data, sort_keys=True),
-                    "mountinfo, task mount namespace"
-                    + (", Pod volume declaration" if data.get("volume_name") else ""),
-                    f"mount VA {m.address:#x}",
-                )
-            for fd, _, data in self.files.get(address, ()):
-                yield record.row(
-                    "storage_access",
-                    "file",
-                    json.dumps(data, sort_keys=True),
-                    "task FD, file.f_path, f_flags and inode",
-                    f"file VA {int(fd.file):#x}",
-                )
-            for n, error in self.errors.get(address, ()):
-                yield record.row(
-                    "storage_access",
-                    "file_observation",
-                    None,
-                    "task FD and inode",
-                    f"{record.location}, FD {n}",
-                    "unreadable",
-                    error,
-                )
+            if items is None or "volume_mapping" in items:
+                yield from self.mount_rows(address, record, catalog)
+            if items is None or "storage_access" in items:
+                yield from self.file_rows(address, record)
+
+    def mount_rows(self, address, record, catalog):
+        if address in catalog.errors:
+            yield record.row(
+                "volume_mapping",
+                "mounts",
+                None,
+                "task mount namespace",
+                record.location,
+                "unreadable",
+                catalog.errors[address],
+            )
+        tree = catalog.by_task.get(address)
+        if tree and tree.incomplete and record.owner.status == "workload":
+            for m in tree.mounts.values():
+                if m.info:
+                    yield record.row(
+                        "volume_mapping",
+                        "namespace_mount_id",
+                        int(m.info.mnt_id),
+                        "mount namespace",
+                        f"mount VA {m.address:#x}",
+                        "partial",
+                        tree.incomplete,
+                    )
+        for m, data in self.mounts.get(address, ()):
+            yield record.row(
+                "volume_mapping",
+                "mount",
+                json.dumps(data, sort_keys=True),
+                "mountinfo, task mount namespace"
+                + (", Pod volume declaration" if data.get("volume_name") else ""),
+                f"mount VA {m.address:#x}",
+            )
+
+    def file_rows(self, address, record):
+        for fd, _, data in self.files.get(address, ()):
+            yield record.row(
+                "storage_access",
+                "file",
+                json.dumps(data, sort_keys=True),
+                "task FD, file.f_path, f_flags and inode",
+                f"file VA {int(fd.file):#x}",
+            )
+        for n, error in self.errors.get(address, ()):
+            yield record.row(
+                "storage_access",
+                "file_observation",
+                None,
+                "task FD and inode",
+                f"{record.location}, FD {n}",
+                "unreadable",
+                error,
+            )

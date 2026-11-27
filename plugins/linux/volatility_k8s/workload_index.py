@@ -7,7 +7,7 @@ from typing import NamedTuple, Optional
 from volatility3.framework import renderers
 from volatility3.plugins.linux.volatility_k8s import output
 from volatility3.plugins.linux.volatility_k8s import kernel
-from volatility3.plugins.linux.volatility_k8s.kernel import cgroups
+from volatility3.plugins.linux.volatility_k8s.kernel import cgroups, kubelet
 
 UID = r"[0-9a-f]{8}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{12}"
 POD_FS = re.compile(rf"pod({UID})", re.I)
@@ -27,51 +27,72 @@ class Ownership(NamedTuple):
     uid: Optional[str]
     cid: Optional[str]
     reason: Optional[str] = None
+    pod_path: Optional[cgroups.CgroupPath] = None
+    root_evidence: Optional[str] = None
 
 
-def pod_component(parts, pos):
+def pod_component(parts, pos, cgroup_root=None):
     """Return the observed UID and whether its Kubernetes ancestry was recovered."""
     fs = POD_FS.fullmatch(parts[pos])
+    root_evidence = None
     if fs:
         parent = parts[pos - 1] if pos else ""
-        anchored = parent == "kubepods" or (
-            pos >= 2
-            and parent in ("besteffort", "burstable")
-            and parts[pos - 2] == "kubepods"
-        )
-        return fs[1].replace("_", "-").lower(), anchored
-    unit = POD_SLICE.fullmatch(parts[pos])
-    if unit:
+        parents = ["kubepods"]
+        if parent in ("besteffort", "burstable"):
+            parents.append(parent)
+        uid = fs[1]
+        if cgroup_root and parts[:pos] == [*cgroup_root[0].split("/"), *parents]:
+            root_evidence = cgroup_root[1]
+    else:
+        unit = POD_SLICE.fullmatch(parts[pos])
+        if not unit:
+            return None, False, None
         root, qos = unit["root"], unit["qos"]
-        parents = [root + ".slice"]
+        # A nested systemd slice must have its encoded ancestor slices.
+        prefixes = root.split("-")
+        parents = [
+            "-".join(prefixes[:i]) + ".slice" for i in range(1, len(prefixes) + 1)
+        ]
         if qos:
             parents.append(root + qos + ".slice")
-        return unit["uid"].replace("_", "-").lower(), parts[
-            max(0, pos - len(parents)) : pos
-        ] == parents
-    return None, False
+        uid = unit["uid"]
+    anchored = root_evidence is not None or parts[:pos] == ["", *parents]
+    return uid.replace("_", "-").lower(), anchored, root_evidence
 
 
-def attribute(paths):
-    uids, cids, pairs = set(), set(), set()
+def attribute(paths, cgroup_root=None):
+    uids, cids = set(), set()
+    verified_pods, pairs = {}, {}
     for path in paths:
         parts = path.path.split("/")
         parent_uid = None
+        root_evidence = None
         for pos, component in enumerate(parts):
             container = CONTAINER.fullmatch(component)
             if container:
                 cid = (container[1] or container[2]).lower()
                 cids.add(cid)
-                if parent_uid and path.error is None:
-                    pairs.add((parent_uid, cid))
-            uid, anchored = pod_component(parts, pos)
+                if parent_uid:
+                    pairs[parent_uid, cid] = root_evidence
+            uid, anchored, root_evidence = pod_component(parts, pos, cgroup_root)
             if uid:
                 uids.add(uid)
-            parent_uid = uid if anchored else None
-    uid = next(iter(uids)) if len(uids) == 1 else None
+            # The Pod evidence survives descendants. Only an immediate container
+            # child can pair its ID with this UID on the next iteration.
+            parent_uid = (
+                uid if anchored and path.error is None and path.address else None
+            )
+            if parent_uid:
+                verified_pods[parent_uid] = (path, root_evidence)
+
+    # Only independently anchored Pod paths and their direct container children
+    # can conflict with ownership. Other ID-shaped names remain raw observations.
+    if len(verified_pods) == len(pairs) == 1:
+        (uid, cid), root_evidence = next(iter(pairs.items()))
+        return Ownership("workload", uid, cid, root_evidence=root_evidence)
+    pod_uids = verified_pods or uids
+    uid = next(iter(pod_uids)) if len(pod_uids) == 1 else None
     cid = next(iter(cids)) if len(cids) == 1 else None
-    if (uid, cid) in pairs:
-        return Ownership("workload", uid, cid)
     if (
         not uids
         and not cids
@@ -84,11 +105,14 @@ def attribute(paths):
         and any(HOST_SERVICE.fullmatch(p.path) for p in paths)
     ):
         return Ownership("host", None, None)
+    pod_path, root_evidence = verified_pods.get(uid, (None, None))
     return Ownership(
         "unknown",
         uid,
         cid,
         "No unambiguous Pod UID and full container ID on one complete cgroup path",
+        pod_path,
+        root_evidence,
     )
 
 
@@ -137,11 +161,15 @@ class TaskRecord:
 
     @property
     def location(self):
-        return f"kernel VA {self.task.vol.offset:#x}"
+        location = f"kernel VA {self.task.vol.offset:#x}"
+        if self.owner.root_evidence:
+            return f"{location}, {self.owner.root_evidence}"
+        return location
 
 
 def build(context, tasks):
     index = {}
+    custom_candidates = []
     for task in tasks:
         paths = cgroups.read_paths(context, task)
         pid_error = None
@@ -150,7 +178,13 @@ def build(context, tasks):
         except kernel.READ_ERRORS as exc:
             pid = renderers.UnreadableValue()
             pid_error = kernel.failure_reason(exc)
-        index[task.vol.offset] = TaskRecord(
-            task, pid, attribute(paths), paths, pid_error
-        )
+        record = TaskRecord(task, pid, attribute(paths), paths, pid_error)
+        index[task.vol.offset] = record
+        if any(not p.error and p.address and "/kubepods/" in p.path[1:] for p in paths):
+            custom_candidates.append(record)
+    if custom_candidates:
+        root = kubelet.cgroup_root(context, index.values())
+        if root:
+            for record in custom_candidates:
+                record.owner = attribute(record.paths, root)
     return index

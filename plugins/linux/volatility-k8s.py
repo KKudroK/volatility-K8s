@@ -22,11 +22,65 @@ from volatility3.plugins.linux.volatility_k8s.kernel import (
 )
 
 
+# Each switch selects an existing evidence category. With no switches the
+# full report also retains the per-task attribution and FD diagnostics.
+FEATURES = {
+    "get_pods": (
+        "workload_attribution",
+        "List observed Pods across all namespaces, one row per UID",
+    ),
+    "describe_pods": (
+        "pod_details",
+        "Describe Pod configuration, container attempts and status",
+    ),
+    "container_process_tree": (
+        "process_lineage",
+        "Show process parentage, executables and arguments",
+    ),
+    "pod_isolation": (
+        "namespace_isolation",
+        "Compare Linux namespaces across workloads and the host",
+    ),
+    "effective_security_context": (
+        "process_security_context",
+        "Show process credentials, capabilities and security state",
+    ),
+    "pod_volumes": (
+        "volume_mapping",
+        "Map Pod mounts, host paths and persistent volumes",
+    ),
+    "pod_file_access": (
+        "storage_access",
+        "Connect open file descriptors to Pod volumes",
+    ),
+    "recover_pod_files": (
+        "file_recovery",
+        "Export recoverable file contents and report missing ranges",
+    ),
+    "pod_network": (
+        "pod_network_topology",
+        "Show Pod sandboxes, network namespaces and interfaces",
+    ),
+    "pod_sockets": ("socket_connections", "Show socket endpoints and owning processes"),
+    "service_dns": (
+        "dns_service_discovery",
+        "Match recovered DNS responses to Services",
+    ),
+    "service_backends": (
+        "service_traffic_path",
+        "Show EndpointSlice candidates and observed conntrack translations",
+    ),
+}
+ALL_ITEMS = frozenset(item for item, _ in FEATURES.values())
+FD_ITEMS = {"socket_connections", "storage_access"}
+STORAGE_ITEMS = {"volume_mapping", "storage_access", "file_recovery"}
+
+
 class VolatilityK8s(interfaces.plugins.PluginInterface):
-    """Reports Kubernetes workload evidence recovered from Linux node memory."""
+    """Recover Kubernetes workload evidence. Combine feature flags or omit them for the full report."""
 
     _required_framework_version = (2, 13, 0)
-    _version = (0, 3, 0)
+    _version = (0, 4, 0)
 
     @classmethod
     def get_requirements(cls):
@@ -54,39 +108,78 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
                 description="Show evidence for this full Pod UID",
                 optional=True,
             ),
+            *(
+                requirements.BooleanRequirement(
+                    name=flag, description=description, optional=True, default=False
+                )
+                for flag, (_, description) in FEATURES.items()
+            ),
         ]
 
-    def _rows(self):
+    def _rows(self, items=ALL_ITEMS):
         kernel = self.context.modules[self.config["kernel"]]
         tasks = pslist.PsList.list_tasks(self.context, self.config["kernel"])
         index = workload_index.build(self.context, tasks)
-        fd_cache = {}
-        files = {
-            address: vfs.collect(
-                self.context, kernel.symbol_table_name, record.task, fd_cache
-            )
-            for address, record in index.items()
-        }
+        full = items == ALL_ITEMS
+        files = None
+        fd_items = items & FD_ITEMS
+        if items & (
+            FD_ITEMS
+            | {"file_recovery", "dns_service_discovery", "service_traffic_path"}
+        ):
+            fd_cache = {}
+            files = {
+                address: vfs.collect(
+                    self.context, kernel.symbol_table_name, record.task, fd_cache
+                )
+                for address, record in index.items()
+            }
         for address, record in index.items():
-            yield from workloads.rows(record)
-            yield from execution.lineage(self.context, record)
-            yield from execution.fd_rows(record, files[address])
-            yield from credentials.rows(record)
-        yield from namespaces.rows(kernel, index)
+            if full:
+                yield from workloads.rows(record)
+            if "process_lineage" in items:
+                yield from execution.lineage(self.context, record)
+            if fd_items:
+                yield from execution.fd_rows(
+                    record, files[address], None if full else fd_items
+                )
+            if "process_security_context" in items:
+                yield from credentials.rows(record)
+        if "namespace_isolation" in items:
+            yield from namespaces.rows(kernel, index)
+        if items <= {"process_lineage", "namespace_isolation"}:
+            return
+
         catalog = mounts.Catalog(self.context, kernel, index)
+        inputs = workloads.MetadataInputs.for_items(items)
         metadata = workloads.collect_metadata(
             self.context,
             kernel,
             index,
-            catalog.metadata_files(workloads.is_metadata_path),
+            catalog.metadata_files(inputs.matches_file),
+            inputs=inputs,
         )
-        yield from metadata.rows(index)
-        yield from network.rows(self.context, kernel, index, files, metadata)
-        observed = storage.Observations(index, catalog, metadata, files)
-        yield from observed.rows(index, catalog)
-        yield from recovery.rows(
-            kernel, index, catalog, observed, self.config.get("pod"), self.open
-        )
+        if "workload_attribution" in items:
+            yield from metadata.pod_rows(index)
+        if items & {"pod_details", "process_security_context"}:
+            yield from metadata.rows(index, None if full else items)
+        if items & network.ITEMS:
+            yield from network.rows(self.context, kernel, index, files, metadata, items)
+        if items & STORAGE_ITEMS:
+            storage_files = (
+                files if items & {"storage_access", "file_recovery"} else None
+            )
+            observed = storage.Observations(index, catalog, metadata, storage_files)
+            if items & {"volume_mapping", "storage_access"}:
+                yield from observed.rows(index, catalog, items)
+            if "file_recovery" in items:
+                yield from recovery.rows(
+                    kernel, index, catalog, observed, self.config.get("pod"), self.open
+                )
 
     def run(self) -> renderers.TreeGrid:
-        return output.tree_grid(self._rows(), self.config.get("pod"))
+        items = {item for flag, (item, _) in FEATURES.items() if self.config.get(flag)}
+        pod = self.config.get("pod")
+        if items == {"workload_attribution"}:
+            return output.pod_grid(self._rows(items), pod)
+        return output.tree_grid(self._rows(items or ALL_ITEMS), pod)

@@ -75,9 +75,38 @@ def lineage(context, record):
         )
 
 
-def fd_rows(record, files):
+def fd_rows(record, files, items=None):
+    diagnostic_items = (
+        ("socket_connections", "storage_access") if items is None else sorted(items)
+    )
     for fd in files.entries:
+        if items is not None and not fd.error and fd.item not in items:
+            continue
         location = f"{record.location}, FD {fd.number}, file VA {int(fd.file):#x}"
+        if fd.error:
+            # The slot is occupied, but its file type could belong to either view.
+            for item in diagnostic_items:
+                yield record.row(
+                    item,
+                    "file_type",
+                    None,
+                    "inode.i_mode",
+                    location,
+                    "unreadable",
+                    fd.error,
+                )
+                if fd.path_error:
+                    yield storage.path_row(
+                        record,
+                        item,
+                        "path",
+                        fd.path,
+                        "file.f_path",
+                        location,
+                        fd.path_error,
+                    )
+            if items is not None:
+                continue
         yield record.row(fd.item, "fd", fd.number, "files_struct.fdt", location)
         yield record.row(
             fd.item, "file_address", int(fd.file), "files_struct.fdt", location
@@ -114,12 +143,18 @@ def fd_rows(record, files):
                 record, fd.item, "path", fd.path, "file.f_path", location, fd.path_error
             )
     if files.error:
-        yield record.row(
-            "process_lineage",
-            "fd_table",
-            None,
-            "files_struct.fdt",
-            record.location,
-            "partial" if files.entries else "unreadable",
-            files.error,
+        table_items = (
+            ("process_lineage", *diagnostic_items)
+            if items is None
+            else diagnostic_items
         )
+        for item in table_items:
+            yield record.row(
+                item,
+                "fd_table",
+                None,
+                "files_struct.fdt",
+                record.location,
+                "partial" if files.entries else "unreadable",
+                files.error,
+            )

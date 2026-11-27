@@ -17,6 +17,7 @@ from volatility3.plugins.linux.volatility_k8s.kernel import (
 
 TOPOLOGY = "pod_network_topology"
 SOCKETS = "socket_connections"
+ITEMS = frozenset({TOPOLOGY, SOCKETS, dns.ITEM, services.ITEM})
 TASK_NETNS = "task.nsproxy.net_ns"
 DEVICE_LIST = "net.dev_base_head"
 SOCKET_CHAIN = "file.private_data -> socket.sk"
@@ -539,29 +540,41 @@ def socket_rows(
         )
 
 
-def rows(context, module, index, files, metadata):
-    try:
-        topology = networking.collect(context, module, index)
-    except kernel.READ_ERRORS as exc:
-        topology = networking.Topology(
-            issues={"kernel topology": kernel.failure_reason(exc)}
-        )
-    yield from topology_rows(index, topology, metadata)
+def rows(context, module, index, files, metadata, items=None):
+    items = ITEMS if items is None else ITEMS.intersection(items)
+    needs_addresses = SOCKETS in items or services.ITEM in items
+    if TOPOLOGY in items or needs_addresses:
+        try:
+            topology = networking.collect(context, module, index)
+        except kernel.READ_ERRORS as exc:
+            topology = networking.Topology(
+                issues={"kernel topology": kernel.failure_reason(exc)}
+            )
+        if TOPOLOGY in items:
+            yield from topology_rows(index, topology, metadata)
+
+    if not (needs_addresses or dns.ITEM in items):
+        return
     inventory = collect_sockets(context, module, index, files)
-    assigned = namespace_addresses(topology)
-    yield from socket_rows(
-        context, module, index, files, topology, metadata, inventory, assigned
-    )
-    dns_servers = {
-        holder["task_address"]
-        for _, _, holder, socket in inventory.observations
-        if socket.get("local_port") == 53 and socket.get("protocol") in {"TCP", "UDP"}
-    }
-    yield from dns.rows(context, index, metadata, dns_servers)
-    try:
-        tracked, limitation = conntrack.collect(context, module)
-    except kernel.READ_ERRORS as exc:
-        tracked, limitation = [], kernel.failure_reason(exc)
-    yield from services.traffic_rows(
-        metadata, inventory, topology, tracked, limitation, assigned=assigned
-    )
+    if needs_addresses:
+        assigned = namespace_addresses(topology)
+    if SOCKETS in items:
+        yield from socket_rows(
+            context, module, index, files, topology, metadata, inventory, assigned
+        )
+    if dns.ITEM in items:
+        dns_servers = {
+            holder["task_address"]
+            for _, _, holder, socket in inventory.observations
+            if socket.get("local_port") == 53
+            and socket.get("protocol") in {"TCP", "UDP"}
+        }
+        yield from dns.rows(context, index, metadata, dns_servers)
+    if services.ITEM in items:
+        try:
+            tracked, limitation = conntrack.collect(context, module)
+        except kernel.READ_ERRORS as exc:
+            tracked, limitation = [], kernel.failure_reason(exc)
+        yield from services.traffic_rows(
+            metadata, inventory, topology, tracked, limitation, assigned=assigned
+        )

@@ -605,11 +605,12 @@ def status_patch(obj, uids):
     }
 
 
-def memory_records(context, layer, sections, comm, uids):
-    marks = dict(MARKERS) if comm != "containerd" else {}
+def memory_records(context, layer, sections, comm, uids, kinds=KINDS):
     if comm == "containerd":
-        marks[containerd.CRI_MARK] = "cri"
-    if comm == "kubelet":
+        marks = {containerd.CRI_MARK: "cri"}
+    else:
+        marks = {mark: kind for mark, kind in MARKERS.items() if kind in kinds}
+    if comm == "kubelet" and "Pod" in kinds:
         marks[b'{"metadata":{"uid":"'] = "patch"
     for lo, length in sections:
         end = lo + length
