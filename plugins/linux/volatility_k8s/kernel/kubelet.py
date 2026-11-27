@@ -6,6 +6,38 @@ from volatility3.plugins.linux.volatility_k8s import kernel
 from volatility3.plugins.linux.volatility_k8s.kernel import tasks
 
 
+# Kubernetes v1.37.1 BoolVar declarations in cmd/kubelet/app/options/options.go
+# and staging/src/k8s.io/component-base/logs/api/v1/options.go.
+_BOOL_FLAGS = {
+    "--anonymous-auth",
+    "--authentication-token-webhook",
+    "--cgroups-per-qos",
+    "--contention-profiling",
+    "--cpu-cfs-quota",
+    "--enable-controller-attach-detach",
+    "--enable-debugging-handlers",
+    "--enable-server",
+    "--exit-on-lock-contention",
+    "--experimental-allocatable-ignore-eviction",
+    "--fail-cgroupv1",
+    "--fail-swap-on",
+    "--kernel-memcg-notification",
+    "--local-storage-capacity-isolation",
+    "--log-json-split-stream",
+    "--log-text-split-stream",
+    "--make-iptables-util-chains",
+    "--protect-kernel-defaults",
+    "--register-node",
+    "--rotate-certificates",
+    "--rotate-server-certificates",
+    "--runonce",
+    "--seccomp-default",
+    "--serialize-image-pulls",
+}
+_TRUE_VALUES = {"1", "t", "T", "true", "True", "TRUE"}
+_BOOL_VALUES = _TRUE_VALUES | {"0", "f", "F", "false", "False", "FALSE"}
+
+
 def _launch_root(args):
     root = None
     args = iter(args)
@@ -15,8 +47,14 @@ def _launch_root(args):
         name, equals, value = arg.partition("=")
         if not name.startswith("-") or name in ("-", "--", "-h", "--help", "--version"):
             return None
-        if name == "--cgroups-per-qos" and not equals:
-            value = "true"  # pflag bool options take an optional value only with "=".
+        if name in _BOOL_FLAGS:
+            # pflag uses true for a bare BoolVar and leaves the next token alone.
+            if not equals:
+                value = "true"
+            if value not in _BOOL_VALUES or (
+                name == "--cgroups-per-qos" and value not in _TRUE_VALUES
+            ):
+                return None
         elif not equals:
             # An option with unknown arity may consume even the next "--flag"
             # as a string. Only use option boundaries we can establish.
@@ -35,15 +73,6 @@ def _launch_root(args):
                 return None
             root = value
         elif name == "--cgroup-driver" and value != "cgroupfs":
-            return None
-        elif name == "--cgroups-per-qos" and value not in {
-            "1",
-            "t",
-            "T",
-            "true",
-            "True",
-            "TRUE",
-        }:
             return None
         elif "_" in name and name.replace("_", "-") in (
             "--cgroup-root",
