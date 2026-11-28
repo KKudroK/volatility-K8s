@@ -1,12 +1,17 @@
 """Decode selected core/v1 and discovery/v1 evidence from bounded memory reads."""
 
 import json
+import re
 import struct
 from collections import defaultdict
 
 from volatility3.framework.layers import scanners
 from volatility3.plugins.linux.volatility_k8s import kernel
-from volatility3.plugins.linux.volatility_k8s.records import containerd
+from volatility3.plugins.linux.volatility_k8s.records import (
+    containerd,
+    events,
+    pod_proto,
+)
 
 LIMIT = 512 << 10
 ERRORS = (
@@ -24,11 +29,14 @@ STATUS_LISTS = {
     "initContainerStatuses": 10,
     "ephemeralContainerStatuses": 13,
 }
+PATCH_MARK = b'{"metadata":{"uid":"'
 TRAILER = b"\x1a\x00\x22\x00"
 
 
-def marker(kind):
-    version = b"discovery.k8s.io/v1" if kind == "EndpointSlice" else b"v1"
+def marker(kind, version=None):
+    version = (
+        version or ("discovery.k8s.io/v1" if kind == "EndpointSlice" else "v1")
+    ).encode()
     encoded = kind.encode()
     typ = (
         b"\x0a"
@@ -41,7 +49,9 @@ def marker(kind):
     return b"k8s\0\x0a" + bytes([len(typ)]) + typ + b"\x12"
 
 
-MARKERS = {marker(kind): kind for kind in KINDS}
+MARKERS = {marker(kind): kind for kind in (*KINDS, "Event")}
+EVENTS_V1_MARKER = marker("Event", events.GROUP)
+MARKERS[EVENTS_V1_MARKER] = "Event"
 
 
 def varint(data, pos):
@@ -104,82 +114,7 @@ def children(record, number):
 REF = {"kind": 1, "namespace": 2, "name": 3, "uid": 4}
 
 
-def container_spec(c):
-    record = strings(c, {"name": 1, "image": 2})
-    mounts = []
-    for mount in children(c, 9):
-        m = strings(mount, {"name": 1, "mountPath": 3, "subPath": 4, "subPathExpr": 6})
-        if 2 in mount:
-            m["readOnly"] = bool(one(mount, 2))
-        mounts.append(m)
-    record["volumeMounts"] = mounts
-    sec = sub(c, 15)
-    security = {
-        k: one(sec, i)
-        for i, k in [
-            (4, "runAsUser"),
-            (8, "runAsGroup"),
-            (7, "allowPrivilegeEscalation"),
-        ]
-        if i in sec
-    }
-    if 1 in sec:
-        caps = sub(sec, 1)
-        security["capabilities"] = {
-            k: [v.decode() for v in caps[i]]
-            for i, k in [(1, "add"), (2, "drop")]
-            if i in caps
-        }
-    if 11 in sec:
-        security["seccompProfile"] = strings(sub(sec, 11), {"type": 1})
-    if security:
-        record["securityContext"] = security
-    return record
-
-
-def container_status(c):
-    result = strings(c, {"name": 1, "containerID": 8})
-    for attr, n in (("state", 2), ("lastState", 3)):
-        state = sub(c, n)
-        record = {}
-        for number, which in [(1, "waiting"), (2, "running"), (3, "terminated")]:
-            if number not in state:
-                continue
-            data = sub(state, number)
-            details = strings(data, {"containerID": 7}) if which == "terminated" else {}
-            if which == "terminated" and 1 in data:
-                details["exitCode"] = one(data, 1)
-            record[which] = details
-        result[attr] = record
-    if 4 in c:
-        result["ready"] = bool(one(c, 4))
-    if 5 in c:
-        result["restartCount"] = one(c, 5)
-    return result
-
-
-def volume(v):
-    out = strings(v, {"name": 1})
-    sources = sub(v, 2)
-    for n, kind, keys in [
-        (1, "hostPath", {"path": 1}),
-        (2, "emptyDir", {"medium": 1}),
-        (10, "persistentVolumeClaim", {"claimName": 1}),
-        (19, "configMap", {}),
-        (6, "secret", {"secretName": 1}),
-        (26, "projected", {}),
-    ]:
-        if n in sources:
-            src = sub(sources, n)
-            out[kind] = strings(src, keys)
-            if kind == "persistentVolumeClaim" and 2 in src:
-                out[kind]["readOnly"] = bool(one(src, 2))
-            if kind == "configMap":
-                out[kind].update(strings(sub(src, 1), {"name": 1}))
-    return out
-
-
-def parse(kind, data):
+def parse(kind, data, version=None):
     root = fields(data)
     m = sub(root, 1)
     meta = strings(m, {"name": 1, "namespace": 3, "uid": 5, "resourceVersion": 6})
@@ -194,6 +129,10 @@ def parse(kind, data):
         "metadata": meta,
         "apiVersion": "discovery.k8s.io/v1" if kind == "EndpointSlice" else "v1",
     }
+    if kind == "Event":
+        obj["apiVersion"] = version or "v1"
+        obj.update(pod_proto.project(root, events.SCHEMAS[obj["apiVersion"]], fields))
+        return events.pod_event(obj)
     if kind == "EndpointSlice":
         if 4 in root:
             obj["addressType"] = one(root, 4).decode()
@@ -218,33 +157,11 @@ def parse(kind, data):
             for p in children(root, 3)
         ]
         return obj
-    spec = sub(root, 2)
     if kind == "Pod":
-        obj["spec"] = {
-            "containers": [container_spec(c) for c in children(spec, 2)],
-            "initContainers": [container_spec(c) for c in children(spec, 20)],
-            # core/v1 EphemeralContainer embeds its container fields in field 1.
-            "ephemeralContainers": [
-                container_spec(sub(c, 1)) for c in children(spec, 34)
-            ],
-            "volumes": [volume(v) for v in children(spec, 1)],
-        }
-        # Kubernetes core/v1 PodSpec.hostNetwork is protobuf field 11.
-        host_network = spec.get(11)
-        if host_network in ([0], [1]):
-            obj["spec"]["hostNetwork"] = bool(host_network[0])
-        st = sub(root, 3)
-        obj["status"] = {
-            **strings(st, {"phase": 1, "podIP": 6}),
-            "conditions": [
-                strings(cond, {"type": 1, "status": 2}) for cond in children(st, 2)
-            ],
-            **{
-                key: [container_status(c) for c in children(st, number)]
-                for key, number in STATUS_LISTS.items()
-            },
-        }
-    elif kind == "PersistentVolumeClaim":
+        obj.update(pod_proto.project(root, pod_proto.POD, fields))
+        return obj
+    spec = sub(root, 2)
+    if kind == "PersistentVolumeClaim":
         obj["spec"] = strings(spec, {"volumeName": 3})
     elif kind == "PersistentVolume":
         src = sub(spec, 2)
@@ -275,7 +192,11 @@ def decode_envelope(raw):
             try:
                 n, start = varint(raw, len(mark))
                 if 0 < n <= LIMIT and raw[start + n :] == TRAILER:
-                    return parse(kind, raw[start : start + n])
+                    return parse(
+                        kind,
+                        raw[start : start + n],
+                        events.GROUP if mark == EVENTS_V1_MARKER else None,
+                    )
             except ERRORS:
                 return
 
@@ -287,13 +208,22 @@ def scan(context, layer, needles, sections):
         )
 
 
-def read_json(layer, pos, end):
+def unique_members(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON member")
+    return obj
+
+
+def read_json(layer, pos, end, *, strict=False):
     # Locate the end in a bounded padded preview, then require every source
     # byte of the chosen object to be resident and valid UTF-8.
     size = min(LIMIT, end - pos)
     preview = layer.read(pos, size, pad=True)
     _, count = json.JSONDecoder().raw_decode(preview.decode("latin1"))
-    return json.loads(layer.read(pos, count))
+    return json.loads(
+        layer.read(pos, count), object_pairs_hook=unique_members if strict else None
+    )
 
 
 def memory_sections(context, task, layer):
@@ -365,7 +295,7 @@ def go_slices(layer, base, field):
         yield ptr + i * stride, layout
 
 
-def go_layouts(context, layer, exe):
+def go_layouts(context, layer, exe, pod_list=False):
     name_refs = {
         struct.pack("<Q", p - 1)
         for p, _ in scan(context, layer, [b"\x08TypeMeta"], exe)
@@ -380,15 +310,20 @@ def go_layouts(context, layer, exe):
                 or pod["TypeMeta"][1] != 0
             ):
                 continue
-            meta, spec, st = (
-                go_fields(layer, pod[k][0]) for k in ("ObjectMeta", "Spec", "Status")
-            )
-            if (
-                {"UID", "Name", "Namespace", "ResourceVersion"} <= meta.keys()
-                and {"Volumes", "Containers", "InitContainers"} <= spec.keys()
-                and {"Phase", "ContainerStatuses", "Conditions", "PodIP"} <= st.keys()
-            ):
+            meta = go_fields(layer, pod["ObjectMeta"][0])
+            if not {"UID", "Name", "Namespace", "ResourceVersion"} <= meta.keys():
+                continue
+            spec = go_fields(layer, pod["Spec"][0])
+            if not {"Volumes", "Containers", "InitContainers"} <= spec.keys():
+                continue
+            try:
+                st = go_fields(layer, pod["Status"][0])
+            except ERRORS:
+                st = {}
+            if {"Phase", "ContainerStatuses", "Conditions", "PodIP"} <= st.keys():
                 yield addr, pod, meta, st
+            elif pod_list:
+                yield addr, pod, meta, {}
         except ERRORS:
             continue
 
@@ -436,7 +371,71 @@ def go_container_statuses(layer, base_status, field):
     return states
 
 
-def go_status(layer, address, layout, uid, known):
+def declared_container_names(spec):
+    """Return names of app containers and restartable init containers in a PodSpec."""
+    if not spec.get("containers"):
+        return None
+    counted, seen = [], set()
+    for group in ("containers", "initContainers"):
+        for c in spec.get(group, ()):
+            name = c.get("name", "")
+            if (
+                not re.fullmatch(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?", name)
+                or name in seen
+            ):
+                return None
+            seen.add(name)
+            policy = c.get("restartPolicy")
+            if policy not in (None, "Always", "OnFailure", "Never"):
+                return None
+            if group == "containers" or policy == "Always":
+                counted.append(name)
+    return tuple(sorted(counted))
+
+
+def go_container_names(layer, base, layout):
+    spec = {}
+    for field, key in (
+        ("Containers", "containers"),
+        ("InitContainers", "initContainers"),
+    ):
+        group = []
+        for addr, fields in go_slices(layer, base, layout[field]):
+            c = {"name": go_string(layer, addr + fields["Name"][1], 63)}
+            if field == "InitContainers" and "RestartPolicy" in fields:
+                ptr = qword(layer, addr + fields["RestartPolicy"][1])
+                if ptr:
+                    c["restartPolicy"] = go_string(layer, ptr, 16)
+            group.append(c)
+        spec[key] = group
+    return declared_container_names(spec)
+
+
+def go_status_fields(layer, base_status, st):
+    phase = go_string(layer, base_status + st["Phase"][1], 16)
+    if phase not in ("Pending", "Running", "Failed", "Succeeded", "Unknown"):
+        return
+    conditions = []
+    for a, f in go_slices(layer, base_status, st["Conditions"]):
+        if go_string(layer, a + f["Type"][1], 64) == "Ready":
+            ready = go_string(layer, a + f["Status"][1], 16)
+            if ready not in ("True", "False", "Unknown") or conditions:
+                return
+            conditions.append({"type": "Ready", "status": ready})
+    states = {}
+    for key in STATUS_LISTS:
+        field = key[0].upper() + key[1:]
+        if field in st:
+            states[key] = go_container_statuses(layer, base_status, st[field])
+    return {
+        "conditions": conditions,
+        **states,
+        "phase": phase,
+        "podIP": go_string(layer, base_status + st["PodIP"][1], 64),
+    }
+
+
+def go_status(layer, address, layout, uid, known, pod_list=False, inspect_reader=None):
     desc, pod, meta, st = layout
     m = address - meta["UID"][1]
     base = m - pod["ObjectMeta"][1]
@@ -455,37 +454,40 @@ def go_status(layer, address, layout, uid, known):
         or not identity["resourceVersion"].isdigit()
     ):
         return
-    base_status = base + pod["Status"][1]
-    phase = go_string(layer, base_status + st["Phase"][1], 16)
-    if phase not in ("Pending", "Running", "Failed", "Succeeded", "Unknown"):
+    if inspect_reader is not None:
+        obj = inspect_reader.pod(base, pod, identity)
+        if obj:
+            obj["_source"] = "kubelet Go Pod"
+            obj["_location"] = f"process VA {base:#x}, reflection field table {desc:#x}"
+        return obj
+    try:
+        status = go_status_fields(layer, base + pod["Status"][1], st)
+    except ERRORS:
+        status = None
+    if status is None and not pod_list:
         return
-    conditions = []
-    for a, f in go_slices(layer, base_status, st["Conditions"]):
-        if go_string(layer, a + f["Type"][1], 64) == "Ready":
-            ready = go_string(layer, a + f["Status"][1], 16)
-            if ready not in ("True", "False", "Unknown") or conditions:
-                return
-            conditions.append({"type": "Ready", "status": ready})
-    states = {}
-    for key in STATUS_LISTS:
-        field = key[0].upper() + key[1:]
-        if field in st:
-            states[key] = go_container_statuses(layer, base_status, st[field])
     obj = {
         "kind": "Pod",
         "metadata": identity,
-        "status": {
-            "conditions": conditions,
-            **states,
-            "phase": phase,
-            "podIP": go_string(layer, base_status + st["PodIP"][1], 64),
-        },
+        "status": status or {},
         "_source": "kubelet Go Pod",
         "_location": f"process VA {base:#x}, reflection field table {desc:#x}",
     }
     try:
         spec_type, spec_offset = pod["Spec"]
-        flag_type, flag_offset = go_fields(layer, spec_type)["HostNetwork"]
+        spec_fields = go_fields(layer, spec_type)
+    except ERRORS:
+        return obj if status is not None else None
+    if pod_list:
+        # This projection cannot replace a full spec used for mount declarations.
+        try:
+            names = go_container_names(layer, base + spec_offset, spec_fields)
+            if names is not None:
+                obj["_declared_containers"] = names
+        except ERRORS:
+            pass
+    try:
+        flag_type, flag_offset = spec_fields["HostNetwork"]
         # internal/abi.Type has Kind at byte 23 on the 64-bit Go layout read
         # above. A reflected one-byte Bool field may hold only 0 or 1.
         if flag_offset < qword(layer, spec_type) and (
@@ -496,11 +498,14 @@ def go_status(layer, address, layout, uid, known):
                 obj["_host_network"] = bool(flag)
     except ERRORS:
         pass
-    return obj
+    return obj if status is not None or "_declared_containers" in obj else None
 
 
-def go_pods(context, layer, exe, heap, known):
-    layouts = list(go_layouts(context, layer, exe))
+def go_pods(context, layer, exe, heap, known, pod_list=False, inspect_pod=False):
+    from volatility3.plugins.linux.volatility_k8s.records import pod_go
+
+    reader = pod_go.Reader(layer) if inspect_pod else None
+    layouts = list(go_layouts(context, layer, exe, pod_list or inspect_pod))
     if not layouts or not known:
         return
     pointers = {}
@@ -515,18 +520,27 @@ def go_pods(context, layer, exe, heap, known):
         found = []
         for layout in layouts:
             try:
-                pod = go_status(layer, addr, layout, uid, known[uid])
+                pod = go_status(layer, addr, layout, uid, known[uid], pod_list, reader)
                 if pod:
                     found.append(pod)
             except ERRORS:
                 continue
-        if found and all(
-            p["status"] == found[0]["status"] and p["metadata"] == found[0]["metadata"]
-            for p in found
-        ):
-            if len({p.get("_host_network") for p in found}) != 1:
-                found[0].pop("_host_network", None)
-            yield found[0]
+        if not found or any(p["metadata"] != found[0]["metadata"] for p in found):
+            continue
+        obj = found[0]
+        for key in ("_host_network", "_declared_containers"):
+            if len({p.get(key) for p in found}) != 1:
+                obj.pop(key, None)
+        if any(p.get("_inspection_spec") != obj.get("_inspection_spec") for p in found):
+            obj.pop("_inspection_spec", None)
+        if any(p["status"] != obj["status"] for p in found):
+            obj["status"] = {}
+        if obj["status"] or "_declared_containers" in obj or "_inspection_spec" in obj:
+            yield obj
+
+
+def patch_fields(record, types):
+    return {k: record[k] for k, t in types.items() if type(record.get(k)) is t}
 
 
 def patch_states(states):
@@ -534,32 +548,47 @@ def patch_states(states):
         return
     projected = []
     for c in states:
-        state, last = c.get("state") or {}, c.get("lastState") or {}
-        if not isinstance(state, dict) or not isinstance(last, dict):
+        if "$patch" in c:
             return
-        prev = last.get("terminated") or {}
-        if not isinstance(prev, dict):
-            return
-        ended = {
-            k: prev[k]
-            for k in ("exitCode", "containerID")
-            if type(prev.get(k)) in (str, int)
-        }
-        projected.append(
+        observed = patch_fields(
+            c,
             {
-                **{
-                    k: c[k]
-                    for k in ("name", "containerID", "ready", "restartCount")
-                    if type(c.get(k)) in (str, int, bool)
-                },
-                "state": {
-                    k: {}
-                    for k in ("running", "terminated", "waiting")
-                    if isinstance(state.get(k), dict)
-                },
-                "lastState": {"terminated": ended} if ended else {},
-            }
+                "name": str,
+                "containerID": str,
+                "image": str,
+                "imageID": str,
+                "ready": bool,
+                "started": bool,
+                "restartCount": int,
+            },
         )
+        for field in ("state", "lastState"):
+            if field not in c:
+                continue
+            value = c[field]
+            if not isinstance(value, dict):
+                return
+            details = {}
+            for mode in ("running", "waiting", "terminated"):
+                if mode in value:
+                    if not isinstance(value[mode], dict):
+                        return
+                    details[mode] = patch_fields(
+                        value[mode],
+                        {
+                            "exitCode": int,
+                            "signal": int,
+                            "reason": str,
+                            "message": str,
+                            "containerID": str,
+                            "startedAt": str,
+                            "finishedAt": str,
+                        },
+                    )
+            if len(details) > 1:
+                return
+            observed[field] = details
+        projected.append(observed)
     return projected
 
 
@@ -571,38 +600,158 @@ def status_patch(obj, uids):
     meta, status = obj["metadata"], obj["status"]
     if not isinstance(meta, dict) or not isinstance(status, dict):
         return
-    conditions = status.get("conditions")
-    if (
-        meta.get("uid") not in uids
-        or not isinstance(conditions, list)
-        or any(not isinstance(c, dict) for c in conditions)
-    ):
+    if not isinstance(meta.get("uid"), str) or meta["uid"] not in uids:
         return
-    states = {key: patch_states(status[key]) for key in STATUS_LISTS if key in status}
-    if any(items is None for items in states.values()):
+    result = patch_fields(
+        status,
+        dict.fromkeys(
+            ("phase", "reason", "message", "podIP", "hostIP", "qosClass", "startTime"),
+            str,
+        ),
+    )
+    for key in ("podIPs", "hostIPs", "conditions"):
+        if key not in status:
+            continue
+        items = status[key]
+        if not isinstance(items, list) or any(
+            not isinstance(c, dict) or "$patch" in c for c in items
+        ):
+            return
+        if key != "conditions":
+            result[key] = [
+                {"ip": c["ip"]} for c in items if isinstance(c.get("ip"), str)
+            ]
+            continue
+        result[key] = [
+            patch_fields(
+                c,
+                {
+                    "type": str,
+                    "status": str,
+                    "reason": str,
+                    "message": str,
+                    "lastTransitionTime": str,
+                    "lastProbeTime": str,
+                    "observedGeneration": int,
+                },
+            )
+            for c in items
+            if isinstance(c.get("type"), str)
+            and c.get("status") in ("True", "False", "Unknown")
+        ]
+    for key in STATUS_LISTS:
+        if key in status:
+            result[key] = patch_states(status[key])
+            if result[key] is None:
+                return
+    if result:
+        return {
+            "kind": "Pod",
+            "metadata": patch_fields(
+                meta,
+                dict.fromkeys(("uid", "resourceVersion", "name", "namespace"), str),
+            ),
+            "status": result,
+        }
+
+
+def json_shape(value, schema):
+    """Check the JSON fields consumed by Pod readers against the same wire schema."""
+    if isinstance(schema, dict):
+        if not isinstance(value, dict):
+            return False
+        for entry in schema.values():
+            key, shape = (entry, str) if isinstance(entry, str) else entry
+            if key is None:
+                if not json_shape(value, shape):
+                    return False
+            elif key in value and not json_shape(value[key], shape):
+                return False
+        return True
+    if isinstance(schema, list):
+        return isinstance(value, list) and all(json_shape(v, schema[0]) for v in value)
+    if schema in ("stringMap", "quantityMap"):
+        shape = str if schema == "stringMap" else "Quantity"
+        return isinstance(value, dict) and all(
+            json_shape(v, shape) for v in value.values()
+        )
+    if schema in ("Time", "MicroTime"):
+        return value is None or isinstance(value, str)
+    if schema == "Quantity":
+        return type(value) in (str, int, float)
+    if schema in ("int32", "int64"):
+        return type(value) is int
+    return type(value) is schema
+
+
+def json_resource(obj, comm=None, uids=()):
+    """Accept a complete typed Pod/Event or a cgroup-anchored untyped kubelet Pod."""
+    if not isinstance(obj, dict) or not events.identity(obj.get("metadata")):
         return
+    kind, version = obj.get("kind"), obj.get("apiVersion")
+    if kind == "Event" and version in ("v1", events.GROUP):
+        return events.pod_event(obj)
+    typed = kind == "Pod" and version == "v1"
+    kubelet_pod = (
+        comm == "kubelet"
+        and obj.keys() == {"metadata", "spec", "status"}
+        and obj["metadata"]["uid"] in uids
+    )
+    if not (typed or kubelet_pod) or not json_shape(obj, pod_proto.POD):
+        return
+    spec = obj.get("spec", {})
+    if not declared_container_names(spec):
+        return
+    # Internal evidence fields (e.g. _historical) cannot be asserted by JSON.
     return {
         "kind": "Pod",
-        "metadata": {
-            k: meta[k]
-            for k in ("uid", "resourceVersion", "name", "namespace")
-            if isinstance(meta.get(k), str)
-        },
-        "status": {
-            **{
-                k: status[k]
-                for k in ("phase", "podIP")
-                if isinstance(status.get(k), str)
-            },
-            "conditions": [
-                {"type": "Ready", "status": c["status"]}
-                for c in conditions
-                if c.get("type") == "Ready"
-                and c.get("status") in ("True", "False", "Unknown")
-            ],
-            **states,
-        },
+        "apiVersion": "v1",
+        "metadata": obj["metadata"],
+        "spec": spec,
+        "status": obj.get("status", {}),
     }
+
+
+# Include each standard leading key of the two Event APIs and Pod. JSON member
+# order and whitespace differ between Go serializers and human-readable buffers.
+JSON_START = (
+    rb'\{[ \t\r\n]*"(?:apiVersion|kind|metadata|spec|status|involvedObject|regarding|'
+    rb"reason|message|note|type|eventTime|series|action|count|related|source|"
+    rb"firstTimestamp|lastTimestamp|reportingComponent|reportingController|"
+    rb'reportingInstance|deprecated(?:Count|Source|FirstTimestamp|LastTimestamp))"[ \t\r\n]*:'
+)
+
+
+class DescribeScanner(scanners.RegExScanner):
+    """Scan serialized JSON and protobuf markers in the same pass over each VMA."""
+
+    def __init__(self, marks):
+        pattern = b"|".join(re.escape(mark) for mark in marks)
+        super().__init__(JSON_START + b"|" + pattern)
+
+    def __call__(self, data, data_offset):
+        for match in self.regex.finditer(data):
+            pos = match.start()
+            if pos < self.chunk_size:
+                mark = match.group()
+                yield pos + data_offset, None if mark.startswith(b"{") else mark
+
+
+def resident_document(layer, pos, lo, end):
+    # A JSON member value or list entry can be a Pod template or embedded copy.
+    # Only attribute a complete standalone object, with its own opening brace.
+    if pos > lo:
+        before = layer.read(max(lo, pos - 128), min(128, pos - lo), pad=True).rstrip(
+            b" \t\r\n"
+        )
+        if not before or before.endswith((b":", b"[", b",", b'"', b"\\")):
+            return
+    # Most heap objects fit in a page. Bound larger reads by the VMA and LIMIT.
+    try:
+        return read_json(layer, pos, min(end, pos + 4096), strict=True)
+    except json.JSONDecodeError:
+        if pos + 4096 < end:
+            return read_json(layer, pos, end, strict=True)
 
 
 def memory_records(context, layer, sections, comm, uids, kinds=KINDS):
@@ -611,12 +760,33 @@ def memory_records(context, layer, sections, comm, uids, kinds=KINDS):
     else:
         marks = {mark: kind for mark, kind in MARKERS.items() if kind in kinds}
     if comm == "kubelet" and "Pod" in kinds:
-        marks[b'{"metadata":{"uid":"'] = "patch"
+        marks[PATCH_MARK] = "patch"
+    describe = "Event" in kinds and comm != "containerd"
+    if not marks:
+        return
+    scanner = (
+        DescribeScanner(marks) if describe else scanners.MultiStringScanner(list(marks))
+    )
     for lo, length in sections:
         end = lo + length
-        for pos, mark in scan(context, layer, marks, [(lo, length)]):
-            kind = marks[mark]
+        for pos, mark in layer.scan(context, scanner, sections=[(lo, length)]):
             try:
+                if mark is None:
+                    raw = resident_document(layer, pos, lo, end)
+                    obj = json_resource(raw, comm, uids)
+                    if obj and obj["kind"] in kinds:
+                        yield "json", obj, pos
+                    elif raw and comm == "kubelet" and "Pod" in kinds:
+                        if (
+                            layer.read(pos, min(len(PATCH_MARK), end - pos))
+                            != PATCH_MARK
+                        ):
+                            continue
+                        patch = status_patch(raw, uids)
+                        if patch:
+                            yield "patch", patch, pos
+                    continue
+                kind = marks[mark]
                 if kind == "cri":
                     ident = containerd.cri(read_json(layer, pos, end))
                     if ident and ident[0] in uids:
@@ -628,13 +798,22 @@ def memory_records(context, layer, sections, comm, uids, kinds=KINDS):
                     if obj:
                         yield "patch", obj, pos
                 else:
-                    n, start = varint(layer.read(pos + len(mark), 10), 0)
-                    start += pos + len(mark)
+                    length_at = pos + len(mark)
+                    n, start = varint(
+                        layer.read(length_at, min(10, end - length_at)), 0
+                    )
+                    start += length_at
                     if (
                         0 < n <= LIMIT
                         and start + n + 4 <= end
                         and layer.read(start + n, 4) == TRAILER
                     ):
-                        yield "object", parse(kind, layer.read(start, n)), pos
+                        obj = parse(
+                            kind,
+                            layer.read(start, n),
+                            events.GROUP if mark == EVENTS_V1_MARKER else None,
+                        )
+                        if obj:
+                            yield "object", obj, pos
             except ERRORS:
                 continue

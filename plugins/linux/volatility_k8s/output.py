@@ -1,6 +1,5 @@
 """Typed evidence rows shared by the workload analyses."""
 
-import json
 from typing import NamedTuple, Union
 
 from volatility3.framework import interfaces, renderers
@@ -23,42 +22,17 @@ class EvidenceRow(NamedTuple):
     reason: TextValue = renderers.NotApplicableValue()
 
 
-def pod_grid(rows, pod=None) -> renderers.TreeGrid:
-    """Present the same Pod summaries as columns when only the list was requested."""
-
-    def values():
-        for row in rows:
-            if pod is not None and pod != row.pod_uid:
-                continue
-            summary = json.loads(row.text_value)
-            yield (
-                0,
-                (
-                    summary["namespace"] or renderers.UnreadableValue(),
-                    summary["name"] or renderers.UnreadableValue(),
-                    row.pod_uid,
-                    summary["tasks"],
-                    summary["evidence"],
-                    row.status,
-                    row.source,
-                    row.location,
-                    row.reason,
-                ),
-            )
-
+def pod_grid(rows) -> renderers.TreeGrid:
     return renderers.TreeGrid(
         [
-            ("Namespace", str),
-            ("Name", str),
-            ("PodUID", str),
-            ("ObservedTasks", int),
-            ("Evidence", str),
-            ("EvidenceStatus", str),
-            ("Source", str),
-            ("Location", str),
-            ("Reason", str),
+            ("POD UID", str),
+            ("NAMESPACE", str),
+            ("POD NAME", str),
+            ("CONTAINER ID", str),
+            ("PID", int),
+            ("COMM", str),
         ],
-        values(),
+        ((0, row) for row in rows),
     )
 
 

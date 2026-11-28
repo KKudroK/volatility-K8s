@@ -9,6 +9,7 @@ from volatility3.plugins.linux import mountinfo, pslist
 from volatility3.plugins.linux.volatility_k8s import output, workload_index
 from volatility3.plugins.linux.volatility_k8s.analysis import (
     execution,
+    inspection,
     network,
     recovery,
     storage,
@@ -27,11 +28,11 @@ from volatility3.plugins.linux.volatility_k8s.kernel import (
 FEATURES = {
     "get_pods": (
         "workload_attribution",
-        "List observed Pods across all namespaces, one row per UID",
+        "List Pod processes with Pod UID, namespace, Pod name, container ID, host PID and comm",
     ),
     "describe_pods": (
         "pod_details",
-        "Describe Pod configuration, container attempts and status",
+        "Inspect Pod configuration, containers, status, events and their memory sources",
     ),
     "container_process_tree": (
         "process_lineage",
@@ -80,7 +81,7 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
     """Recover Kubernetes workload evidence. Combine feature flags or omit them for the full report."""
 
     _required_framework_version = (2, 13, 0)
-    _version = (0, 4, 0)
+    _version = (0, 7, 0)
 
     @classmethod
     def get_requirements(cls):
@@ -105,7 +106,7 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
             ),
             requirements.StringRequirement(
                 name="pod",
-                description="Show evidence for this full Pod UID",
+                description="Select a full Pod UID, or an exact Pod name with --describe-pods alone",
                 optional=True,
             ),
             *(
@@ -159,8 +160,14 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
             catalog.metadata_files(inputs.matches_file),
             inputs=inputs,
         )
+        if items == {"pod_details"}:
+            yield from inspection.reports(metadata, index, self.config.get("pod"))
+            return
+        if items == {"workload_attribution"}:
+            yield from metadata.pod_process_rows(index, self.config.get("pod"))
+            return
         if "workload_attribution" in items:
-            yield from metadata.pod_rows(index)
+            yield from metadata.pod_rows(index, inputs.pod_list)
         if items & {"pod_details", "process_security_context"}:
             yield from metadata.rows(index, None if full else items)
         if items & network.ITEMS:
@@ -181,5 +188,10 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
         items = {item for flag, (item, _) in FEATURES.items() if self.config.get(flag)}
         pod = self.config.get("pod")
         if items == {"workload_attribution"}:
-            return output.pod_grid(self._rows(items), pod)
+            return output.pod_grid(self._rows(items))
+        if items == {"pod_details"}:
+            return renderers.TreeGrid(
+                [("Pod Inspection", str)],
+                ((0, (report,)) for report in self._rows(items)),
+            )
         return output.tree_grid(self._rows(items or ALL_ITEMS), pod)

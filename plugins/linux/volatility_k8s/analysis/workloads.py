@@ -7,13 +7,23 @@ from dataclasses import dataclass, field
 
 from volatility3.framework import renderers
 from volatility3.framework.objects import utility
-from volatility3.plugins.linux.volatility_k8s import output
+from volatility3.plugins.linux.volatility_k8s import kernel, output
 from volatility3.plugins.linux.volatility_k8s.kernel import vfs
 from volatility3.plugins.linux.volatility_k8s.records import (
     containerd,
     kine_sqlite,
     kubernetes,
 )
+
+
+def comm_row(record):
+    return record.read(
+        "workload_attribution",
+        "comm",
+        "task_struct.comm",
+        record.location,
+        lambda: utility.array_to_string(record.task.comm),
+    )
 
 
 def rows(record):
@@ -38,13 +48,7 @@ def rows(record):
             "unreadable",
             record.pid_error,
         )
-    yield record.read(
-        item,
-        "comm",
-        "task_struct.comm",
-        record.location,
-        lambda: utility.array_to_string(record.task.comm),
-    )
+    yield comm_row(record)
     for path in record.paths:
         location = (
             f"{record.location}, cgroup VA {path.address:#x}"
@@ -103,6 +107,7 @@ class MetadataInputs:
     kinds: frozenset = frozenset(kubernetes.KINDS)
     security: bool = True
     statuses: bool = True
+    pod_list: bool = False
 
     @classmethod
     def for_items(cls, items):
@@ -111,6 +116,8 @@ class MetadataInputs:
             kinds.update(("Pod", "PersistentVolume", "PersistentVolumeClaim"))
         if items & {"workload_attribution", "pod_details", "pod_network_topology"}:
             kinds.add("Pod")
+        if items == {"pod_details"}:
+            kinds.add("Event")
         if items & {
             "socket_connections",
             "dns_service_discovery",
@@ -123,6 +130,7 @@ class MetadataInputs:
             frozenset(kinds),
             "process_security_context" in items,
             "pod_details" in items,
+            "workload_attribution" in items,
         )
 
     @property
@@ -340,7 +348,151 @@ def identity_locations(citations):
     }
 
 
-def pod_identity(uid, records, objects, attempts):
+def counted_containers(objects):
+    specs = []
+    for obj in objects:
+        names = obj.get("_declared_containers")
+        if names is None:
+            names = kubernetes.declared_container_names(obj.get("spec", {}))
+        if names is not None:
+            specs.append((obj, names))
+    latest = {names for _, names in latest_matches(specs)}
+    return next(iter(latest)) if len(latest) == 1 else None
+
+
+def live_container_ids(records, *, require_attribution=False):
+    live, uncertain = set(), set()
+    for record in records:
+        owner = record.owner
+        try:
+            if (
+                int(record.task.exit_state)
+                and int(record.task.signal.live.counter) <= 0
+            ):
+                continue
+            ids = live
+        except kernel.READ_ERRORS:
+            ids = uncertain
+        if owner.cid and (not require_attribution or owner.status == "workload"):
+            ids.add(owner.cid)
+        else:
+            # None means a possibly live task has no identified container.
+            uncertain.update(owner.conflicting_cids or (owner.cid,))
+    return live, uncertain - live
+
+
+def partial_container_evidence(unscoped, index, attempts, observations):
+    """Use incomplete or conflicting cgroup evidence only for inventory counts."""
+    linked, possible = defaultdict(set), defaultdict(set)
+    live, uncertain = live_container_ids(unscoped)
+    unscoped_ids = live | uncertain
+    # A verified Pod path and a separate CID still need the same runtime/status join.
+    scoped_live, _ = live_container_ids(
+        r for r in index.values() if r.owner.pod_path and r.owner.cid
+    )
+    live.update(scoped_live)
+    cids = unscoped_ids | scoped_live
+    if not cids:
+        return linked, possible
+
+    claims = defaultdict(set)
+    for record in index.values():
+        owner = record.owner
+        if not owner.uid:
+            continue
+        for cid in owner.conflicting_cids or (owner.cid,):
+            if cid in cids:
+                claims[cid].add(owner.uid)
+    for uid, cid in attempts:
+        if cid in cids:
+            claims[cid].add(uid)
+    states = defaultdict(set)
+    for uid, objects in observations.items():
+        for obj in objects:
+            if obj.get("_historical"):
+                continue
+            for entry in container_statuses(obj.get("status", {})):
+                cid = full_cid(entry.get("containerID"))
+                if cid in cids:
+                    claims[cid].add(uid)
+                    states[uid, cid].update(entry.get("state", {}))
+    for cid in cids:
+        owners = claims[cid]
+        for uid in owners or {None}:
+            key = uid, cid
+            if (
+                len(owners) == 1
+                and cid in live
+                and key in attempts
+                and states[key] == {"running"}
+            ):
+                linked[uid].add(cid)
+            elif cid in unscoped_ids:
+                # Pod-scoped uncertainty is already counted with that Pod's tasks.
+                possible[uid].add(cid)
+    return linked, possible
+
+
+def running_containers(uid, records, attempts, objects, declared, linked, possible):
+    if not records:
+        return None
+    live, uncertain = live_container_ids(records, require_attribution=True)
+    live.update(linked)
+    identities = {cid: attempts[uid, cid][0] for cid in live if (uid, cid) in attempts}
+    sandboxes = {ident[2] for ident in identities.values()}
+
+    # Status alone can describe an older attempt. Join by the full ID of a
+    # live task before using the name or distinguishing app and debug roles.
+    roles = defaultdict(set)
+    auxiliary = set()
+    for obj in objects:
+        spec = obj.get("spec", {})
+        for group in ("initContainers", "ephemeralContainers"):
+            auxiliary.update(c["name"] for c in spec.get(group, ()) if c.get("name"))
+        for group in kubernetes.STATUS_LISTS:
+            for c in obj.get("status", {}).get(group, ()):
+                cid = full_cid(c.get("containerID"))
+                if (
+                    cid in live
+                    and isinstance(c.get("name"), str)
+                    and c["name"]
+                    and set(c.get("state", {})) == {"running"}
+                ):
+                    roles[cid].add((c["name"], group))
+
+    running = set()
+    for cid in live - sandboxes:
+        names = {name for name, _ in roles[cid]}
+        if cid in identities and identities[cid][5]:
+            names.add(identities[cid][5])
+        if len(names) != 1:
+            return None
+        name = next(iter(names))
+        groups = {group for _, group in roles[cid]}
+        if len(groups) > 1:
+            return None
+        if declared is None:
+            if groups == {"ephemeralContainerStatuses"}:
+                continue
+            if groups != {"containerStatuses"}:
+                return None
+        elif name not in declared:
+            if groups == {"containerStatuses"} or not (groups or name in auxiliary):
+                return None
+            continue
+        elif groups == {"ephemeralContainerStatuses"}:
+            return None
+        if name in running:  # Two live IDs claim the same logical container.
+            return None
+        running.add(name)
+    if (possible | uncertain) - live - sandboxes and (
+        declared is None or len(running) < len(declared)
+    ):
+        return None
+    return len(running)
+
+
+def pod_identity(uid, records, objects, attempts, counts=None):
     task_evidence = []
     candidates = []
     evidence_type = "task_cgroup"
@@ -388,6 +540,8 @@ def pod_identity(uid, records, objects, attempts):
         "tasks": len(records),
         "evidence": evidence_type,
     }
+    if counts is not None:
+        summary.update(counts)
     fields = []
     for key, field_name in (
         ("name", "pod_name"),
@@ -448,23 +602,78 @@ class Metadata:
     statuses: dict = field(default_factory=dict)
     declarations: dict = field(default_factory=dict)
     observations: dict = field(default_factory=lambda: defaultdict(list))
+    events: list = field(default_factory=list)
 
-    def _pod_identities(self, index):
+    def pod_identities(self, index, listing=False, references=None):
         tasks = defaultdict(list)
+        unscoped = []
         for record in index.values():
             if record.owner.status == "workload" or record.owner.pod_path:
                 tasks[record.owner.uid].append(record)
-        for uid in sorted(tasks.keys() | self.observations.keys() | self.pods.keys()):
-            objects = self.observations.get(uid, ())
-            if not objects and uid in self.pods:
-                objects = [self.pods[uid]]
+            elif listing and (
+                record.owner.conflicting_cids
+                or (record.owner.cid and any(path.error for path in record.paths))
+            ):
+                unscoped.append(record)
+        observations = dict(self.observations)
+        for uid, obj in self.pods.items():
+            if not observations.get(uid):
+                observations[uid] = (obj,)
+        for uid, refs in (references or {}).items():
+            if not any(o["metadata"].get("name") for o in observations.get(uid, ())):
+                observations[uid] = refs
+        if listing:
+            linked, possible = partial_container_evidence(
+                unscoped, index, self.attempts, observations
+            )
+        for uid in sorted(tasks.keys() | observations.keys()):
+            objects = observations.get(uid, ())
             if objects or uid in tasks:
-                yield pod_identity(uid, tasks.get(uid, ()), objects, self.attempts)
+                records = tasks.get(uid, ())
+                counts = None
+                if listing:
+                    current = [obj for obj in objects if not obj.get("_historical")]
+                    declared = counted_containers(current)
+                    counts = {
+                        "declared": len(declared) if declared is not None else None,
+                        "running": running_containers(
+                            uid,
+                            records,
+                            self.attempts,
+                            current,
+                            declared,
+                            linked[uid],
+                            possible[uid] | possible[None],
+                        ),
+                    }
+                inventory, fields = pod_identity(
+                    uid, records, objects, self.attempts, counts
+                )
+                yield records, inventory, fields
 
-    def pod_rows(self, index):
+    def pod_rows(self, index, listing=False):
         """Emit one inventory row per UID with its task or Pod object evidence."""
-        for inventory, _ in self._pod_identities(index):
+        for _, inventory, _ in self.pod_identities(index, listing):
             yield inventory
+
+    def pod_process_rows(self, index, pod=None):
+        """Link each observed process to the identity recovered for its Pod UID."""
+        for records, inventory, (name, namespace) in self.pod_identities(index):
+            uid = inventory.pod_uid
+            if pod is not None and pod != uid:
+                continue
+            for record in sorted(
+                records, key=lambda r: r.pid if isinstance(r.pid, int) else float("inf")
+            ):
+                comm = comm_row(record)
+                yield (
+                    uid,
+                    namespace.text_value,
+                    name.text_value,
+                    comm.container_id,
+                    record.pid,
+                    comm.text_value,
+                )
 
     def rows(self, index, items=None):
         details = items is None or "pod_details" in items
@@ -472,7 +681,7 @@ class Metadata:
         if not (details or security):
             return
         if details:
-            for _, fields in self._pod_identities(index):
+            for _, _, fields in self.pod_identities(index):
                 yield from fields
         sandboxes = defaultdict(set)
         owners = defaultdict(set)
@@ -595,7 +804,13 @@ def resolve_identities(result, candidates, active):
             continue
         # Prefer evidence containing the attempt number when available.
         ident = max(anchored, key=lambda v: (v[6] is not None, bool(v[5])))
-        result.attempts[uid, cid] = (ident, *records[ident])
+        source, location = records[ident]
+        if names and not ident[5]:
+            named = next(v for v in anchored if v[5])
+            sources = identity_locations((records[ident], records[named]))
+            ident = (*ident[:5], named[5], ident[6])
+            source, location = sources["source"], sources["location"]
+        result.attempts[uid, cid] = (ident, source, location)
         if cid != ident[2] and names:
             result.container_names[cid] = next(iter(names))
 
@@ -621,7 +836,20 @@ def kine_resources(files, resources, seen, kinds=kubernetes.KINDS):
         # A tombstone or unreadable newer value supersedes older decoded rows.
         versions[key] = revision
         obj = kubernetes.decode_envelope(data) if data else None
-        if not obj:
+        if (
+            not obj
+            and "Event" in kinds
+            and data
+            and len(data) <= kubernetes.LIMIT
+            and data.lstrip().startswith(b"{")
+        ):
+            try:
+                obj = kubernetes.json_resource(
+                    json.loads(data, object_pairs_hook=kubernetes.unique_members)
+                )
+            except kubernetes.ERRORS:
+                continue
+        if not obj or obj["kind"] not in kinds:
             continue
         meta = obj["metadata"]
         prefix = kine_sqlite.PREFIXES[obj["kind"]]
@@ -718,6 +946,10 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
                     add_identity(runtime, obj, "containerd CRI v1", loc)
                 elif kind == "patch":
                     accept_resource(obj, "kubelet status patch", loc, resources, seen)
+                elif kind == "json":
+                    accept_resource(
+                        obj, comm + " serialized " + obj["kind"], loc, resources, seen
+                    )
                 else:
                     accept_resource(
                         obj, comm + " runtime.Unknown", loc, resources, seen
@@ -726,13 +958,24 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
             continue
     resolve_identities(result, runtime, active)
     for pid, layer, exe, heap in kubelets:
-        for obj in kubernetes.go_pods(context, layer, exe, heap, result.names):
+        for obj in kubernetes.go_pods(
+            context,
+            layer,
+            exe,
+            heap,
+            result.names,
+            inputs.pod_list,
+            inspect_pod="Event" in inputs.kinds,
+        ):
             location = f"kubelet PID {pid}, " + obj.pop("_location")
             accept_resource(obj, obj.pop("_source"), location, resources, seen)
     latest = {}
     for obj in resources:
         uid = obj["metadata"]["uid"]
         kind = obj["kind"]
+        if kind == "Event":
+            result.events.append(obj)
+            continue
         if kind == "Pod":
             result.observations[uid].append(obj)
             if uid not in active or "spec" not in obj:

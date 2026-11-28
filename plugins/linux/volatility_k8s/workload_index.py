@@ -29,6 +29,7 @@ class Ownership(NamedTuple):
     reason: Optional[str] = None
     pod_path: Optional[cgroups.CgroupPath] = None
     root_evidence: Optional[str] = None
+    conflicting_cids: frozenset = frozenset()
 
 
 def pod_component(parts, pos, cgroup_root=None):
@@ -113,6 +114,7 @@ def attribute(paths, cgroup_root=None):
         "No unambiguous Pod UID and full container ID on one complete cgroup path",
         pod_path,
         root_evidence,
+        frozenset(cids) if len(cids) > 1 else frozenset(),
     )
 
 
