@@ -14,6 +14,7 @@ from volatility3.plugins.linux.volatility_k8s.records import (
     kine_sqlite,
     pod_go,
     kubernetes,
+    sandbox,
 )
 
 
@@ -110,6 +111,7 @@ class MetadataInputs:
     statuses: bool = True
     pod_list: bool = False
     volume_report: bool = False
+    topology_report: bool = False
 
     @classmethod
     def for_items(cls, items):
@@ -143,6 +145,7 @@ class MetadataInputs:
             "pod_details" in items,
             "workload_attribution" in items,
             items in ({"volume_mapping"}, {"storage_access"}, {"file_recovery"}),
+            items == {"pod_network_topology"},
         )
 
     @property
@@ -150,6 +153,10 @@ class MetadataInputs:
         return self.security or "Pod" in self.kinds
 
     def matches_file(self, path):
+        if self.topology_report and (
+            sandbox.CRIO_FILE.search(path) or sandbox.CACHE_FILE.search(path)
+        ):
+            return True
         if path.endswith(SQLITE_SUFFIXES):
             return bool(self.kinds)
         if not self.runtime:
@@ -635,6 +642,7 @@ class Metadata:
     container_names: dict = field(default_factory=dict)
     names: dict = field(default_factory=dict)
     attempts: dict = field(default_factory=dict)
+    sandboxes: dict = field(default_factory=lambda: defaultdict(list))
     statuses: dict = field(default_factory=dict)
     declarations: dict = field(default_factory=dict)
     observations: dict = field(default_factory=lambda: defaultdict(list))
@@ -911,7 +919,8 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
             pod_uids.add(r.owner.uid)
     runtime = defaultdict(dict)
     resources, seen = [], set()
-    dbs = defaultdict(dict)
+    dbs, cni = defaultdict(dict), defaultdict(list)
+    active_cids = set().union(*active.values())
     for _, inode, path in cached_files:
         if not inputs.matches_file(path):
             continue
@@ -933,6 +942,17 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
                     dbs[int(inode.i_sb), base]["wal" if wal else "db"] = raw, loc
                 continue
             if raw is None:
+                continue
+            if inputs.topology_report and (match := sandbox.CACHE_FILE.search(path)):
+                sid = match[1]
+                if sid in active_cids and (fact := sandbox.cni_cache(raw, sid, path)):
+                    cni[sid].append(fact)
+                continue
+            if inputs.topology_report and (match := sandbox.CRIO_FILE.search(path)):
+                ident, fact = sandbox.crio_oci(json.loads(raw), match[1])
+                if ident and ident[1] in active.get(ident[0], ()):
+                    add_identity(runtime, ident, "CRI-O OCI config.json", loc)
+                    result.sandboxes[ident[0], ident[2]].append(fact)
                 continue
             data = json.loads(raw)
             cid, suffix = RUNTIME_FILE.search(path).groups()
@@ -961,6 +981,8 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
     )
     if need_runtime:
         processes.add("containerd")
+    if inputs.topology_report:
+        processes.add("crio")
     kubelets = []
     for r in index.values():
         try:
@@ -975,11 +997,29 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
             if comm == "kubelet" and "Pod" in inputs.kinds:
                 kubelets.append((r.pid, layer, exe, heap))
             for kind, obj, pos in kubernetes.memory_records(
-                context, layer, heap + mapped, comm, pod_uids, inputs.kinds
+                context,
+                layer,
+                heap + mapped,
+                comm,
+                pod_uids,
+                inputs.kinds,
+                **({"sandbox_network": True} if inputs.topology_report else {}),
             ):
                 loc = f"{comm} PID {r.pid}, process VA {pos:#x}"
                 if kind == "cri":
                     add_identity(runtime, obj, "containerd CRI v1", loc)
+                elif kind == "sandbox_network":
+                    uid, sid, fact = obj
+                    if sid in active.get(uid, ()):
+                        if fact.get("identity"):
+                            add_identity(
+                                runtime,
+                                fact["identity"],
+                                fact["runtime"] + " CRI status",
+                                loc,
+                            )
+                        if fact not in result.sandboxes[uid, sid]:
+                            result.sandboxes[uid, sid].append(fact)
                 elif kind == "patch":
                     accept_resource(obj, "kubelet status patch", loc, resources, seen)
                 elif kind == "json":
@@ -993,6 +1033,11 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
         except kubernetes.ERRORS:
             continue
     resolve_identities(result, runtime, active)
+    if inputs.topology_report:
+        for (uid, cid), entry in result.attempts.items():
+            sid = entry[0][2]
+            if cid == sid and sid in cni:
+                result.sandboxes[uid, sid].extend(cni[sid])
     for pid, layer, exe, heap in kubelets:
         for obj in kubernetes.go_pods(
             context,
