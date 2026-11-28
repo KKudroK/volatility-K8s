@@ -488,6 +488,7 @@ TOLERATION = {
 SPEC = {
     1: ("volumes", [{1: "name", 2: (None, VOLUME_SOURCE)}]),
     2: ("containers", [CONTAINER]),
+    6: "dnsPolicy",
     7: ("nodeSelector", "stringMap"),
     8: "serviceAccountName",
     10: "nodeName",
@@ -496,6 +497,14 @@ SPEC = {
     22: ("tolerations", [TOLERATION]),
     24: "priorityClassName",
     25: ("priority", "int32"),
+    26: (
+        "dnsConfig",
+        {
+            1: ("nameservers", [str]),
+            2: ("searches", [str]),
+            3: ("options", [{1: "name", 2: "value"}]),
+        },
+    ),
     29: "runtimeClassName",
     34: ("ephemeralContainers", [{1: (None, CONTAINER), 2: "targetContainerName"}]),
 }
