@@ -114,7 +114,11 @@ class MetadataInputs:
         kinds = set()
         if items & {"volume_mapping", "storage_access", "file_recovery"}:
             kinds.update(("Pod", "PersistentVolume", "PersistentVolumeClaim"))
-        if items in ({"process_lineage"}, {"namespace_isolation"}) or items & {
+        if items in (
+            {"process_lineage"},
+            {"namespace_isolation"},
+            {"process_security_context"},
+        ) or items & {
             "workload_attribution",
             "pod_details",
             "pod_network_topology",
@@ -132,7 +136,8 @@ class MetadataInputs:
             kinds.add("EndpointSlice")
         return cls(
             frozenset(kinds),
-            "process_security_context" in items,
+            "process_security_context" in items
+            and items != {"process_security_context"},
             "pod_details" in items,
             "workload_attribution" in items,
         )

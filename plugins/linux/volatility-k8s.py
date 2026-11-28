@@ -14,11 +14,13 @@ from volatility3.plugins.linux.volatility_k8s.analysis import (
     network,
     process_tree,
     recovery,
+    security,
     storage,
     workloads,
 )
 from volatility3.plugins.linux.volatility_k8s.kernel import (
     credentials,
+    lsm,
     mounts,
     namespaces,
     vfs,
@@ -46,7 +48,7 @@ FEATURES = {
     ),
     "effective_security_context": (
         "process_security_context",
-        "Show process credentials, capabilities and security state",
+        "Show and compare applied credentials, capabilities, seccomp, No New Privs, AppArmor and SELinux by Pod",
     ),
     "pod_volumes": (
         "volume_mapping",
@@ -78,6 +80,7 @@ ALL_ITEMS = frozenset(item for item, _ in FEATURES.values())
 FD_ITEMS = {"socket_connections", "storage_access"}
 STORAGE_ITEMS = {"volume_mapping", "storage_access", "file_recovery"}
 REPORT_TITLES = {
+    "process_security_context": "Security Context",
     "pod_details": "Pod Inspection",
     "process_lineage": "Process Execution",
     "namespace_isolation": "Namespace Isolation",
@@ -88,7 +91,7 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
     """Recover Kubernetes workload evidence. Combine feature flags or omit them for the full report."""
 
     _required_framework_version = (2, 13, 0)
-    _version = (0, 9, 0)
+    _version = (0, 10, 0)
 
     @classmethod
     def get_requirements(cls):
@@ -130,6 +133,9 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
         index = workload_index.build(self.context, tasks)
         full = items == ALL_ITEMS
         single = next(iter(items)) if len(items) == 1 else None
+        security_modules = (
+            lsm.SecurityModules(kernel) if "process_security_context" in items else None
+        )
         files = None
         fd_items = items & FD_ITEMS
         if items & (
@@ -152,8 +158,8 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
                 yield from execution.fd_rows(
                     record, files[address], None if full else fd_items
                 )
-            if "process_security_context" in items:
-                yield from credentials.rows(record)
+            if security_modules and single != "process_security_context":
+                yield from credentials.rows(record, security_modules)
         if "namespace_isolation" in items and single != "namespace_isolation":
             yield from namespaces.rows(kernel, index)
         if items == {"process_lineage", "namespace_isolation"}:
@@ -168,6 +174,11 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
             catalog.metadata_files(inputs.matches_file),
             inputs=inputs,
         )
+        if single == "process_security_context":
+            yield from security.reports(
+                security_modules, index, metadata, self.config.get("pod")
+            )
+            return
         if single == "namespace_isolation":
             yield from isolation.reports(
                 kernel, index, metadata, self.config.get("pod")
