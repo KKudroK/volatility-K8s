@@ -21,6 +21,7 @@ from volatility3.plugins.linux.volatility_k8s.analysis import (
     security,
     storage,
     topology,
+    traffic,
     volumes,
     workloads,
 )
@@ -82,7 +83,7 @@ FEATURES = {
     ),
     "service_backends": (
         "service_traffic_path",
-        "Show EndpointSlice candidates and observed conntrack translations",
+        "Inspect Service exposure, backend candidates and observed traffic paths",
     ),
 }
 ALL_ITEMS = frozenset(item for item, _ in FEATURES.values())
@@ -99,6 +100,7 @@ REPORT_TITLES = {
     "pod_network_topology": "Pod Network Topology",
     "socket_connections": "Pod Communication",
     "dns_service_discovery": "DNS and Service Discovery",
+    "service_traffic_path": "Service and Traffic Path",
 }
 
 
@@ -106,7 +108,7 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
     """Recover Kubernetes workload evidence. Combine feature flags or omit them for the full report."""
 
     _required_framework_version = (2, 13, 0)
-    _version = (0, 16, 0)
+    _version = (0, 17, 0)
 
     @classmethod
     def get_requirements(cls):
@@ -226,6 +228,17 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
             return
         if single == "dns_service_discovery":
             yield from dns_report.reports(
+                self.context,
+                kernel,
+                index,
+                files,
+                catalog,
+                metadata,
+                self.config.get("pod"),
+            )
+            return
+        if single == "service_traffic_path":
+            yield from traffic.reports(
                 self.context,
                 kernel,
                 index,
