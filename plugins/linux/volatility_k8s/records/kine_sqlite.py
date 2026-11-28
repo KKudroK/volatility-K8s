@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 MAX_DB = 64 << 20
 PREFIXES = {
     "Pod": "/registry/pods/",
+    "Event": "/registry/events/",
     "Service": "/registry/services/specs/",
     "EndpointSlice": "/registry/endpointslices/",
     "PersistentVolume": "/registry/persistentvolumes/",

@@ -116,6 +116,8 @@ class MetadataInputs:
             kinds.update(("Pod", "PersistentVolume", "PersistentVolumeClaim"))
         if items & {"workload_attribution", "pod_details", "pod_network_topology"}:
             kinds.add("Pod")
+        if items == {"pod_details"}:
+            kinds.add("Event")
         if items & {
             "socket_connections",
             "dns_service_discovery",
@@ -600,8 +602,9 @@ class Metadata:
     statuses: dict = field(default_factory=dict)
     declarations: dict = field(default_factory=dict)
     observations: dict = field(default_factory=lambda: defaultdict(list))
+    events: list = field(default_factory=list)
 
-    def _pod_identities(self, index, listing=False):
+    def pod_identities(self, index, listing=False, references=None):
         tasks = defaultdict(list)
         unscoped = []
         for record in index.values():
@@ -616,6 +619,9 @@ class Metadata:
         for uid, obj in self.pods.items():
             if not observations.get(uid):
                 observations[uid] = (obj,)
+        for uid, refs in (references or {}).items():
+            if not any(o["metadata"].get("name") for o in observations.get(uid, ())):
+                observations[uid] = refs
         if listing:
             linked, possible = partial_container_evidence(
                 unscoped, index, self.attempts, observations
@@ -647,12 +653,12 @@ class Metadata:
 
     def pod_rows(self, index, listing=False):
         """Emit one inventory row per UID with its task or Pod object evidence."""
-        for _, inventory, _ in self._pod_identities(index, listing):
+        for _, inventory, _ in self.pod_identities(index, listing):
             yield inventory
 
     def pod_process_rows(self, index, pod=None):
         """Link each observed process to the identity recovered for its Pod UID."""
-        for records, inventory, (name, namespace) in self._pod_identities(index):
+        for records, inventory, (name, namespace) in self.pod_identities(index):
             uid = inventory.pod_uid
             if pod is not None and pod != uid:
                 continue
@@ -675,7 +681,7 @@ class Metadata:
         if not (details or security):
             return
         if details:
-            for _, _, fields in self._pod_identities(index):
+            for _, _, fields in self.pod_identities(index):
                 yield from fields
         sandboxes = defaultdict(set)
         owners = defaultdict(set)
@@ -830,7 +836,20 @@ def kine_resources(files, resources, seen, kinds=kubernetes.KINDS):
         # A tombstone or unreadable newer value supersedes older decoded rows.
         versions[key] = revision
         obj = kubernetes.decode_envelope(data) if data else None
-        if not obj:
+        if (
+            not obj
+            and "Event" in kinds
+            and data
+            and len(data) <= kubernetes.LIMIT
+            and data.lstrip().startswith(b"{")
+        ):
+            try:
+                obj = kubernetes.json_resource(
+                    json.loads(data, object_pairs_hook=kubernetes.unique_members)
+                )
+            except kubernetes.ERRORS:
+                continue
+        if not obj or obj["kind"] not in kinds:
             continue
         meta = obj["metadata"]
         prefix = kine_sqlite.PREFIXES[obj["kind"]]
@@ -927,6 +946,10 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
                     add_identity(runtime, obj, "containerd CRI v1", loc)
                 elif kind == "patch":
                     accept_resource(obj, "kubelet status patch", loc, resources, seen)
+                elif kind == "json":
+                    accept_resource(
+                        obj, comm + " serialized " + obj["kind"], loc, resources, seen
+                    )
                 else:
                     accept_resource(
                         obj, comm + " runtime.Unknown", loc, resources, seen
@@ -936,7 +959,13 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
     resolve_identities(result, runtime, active)
     for pid, layer, exe, heap in kubelets:
         for obj in kubernetes.go_pods(
-            context, layer, exe, heap, result.names, inputs.pod_list
+            context,
+            layer,
+            exe,
+            heap,
+            result.names,
+            inputs.pod_list,
+            inspect_pod="Event" in inputs.kinds,
         ):
             location = f"kubelet PID {pid}, " + obj.pop("_location")
             accept_resource(obj, obj.pop("_source"), location, resources, seen)
@@ -944,6 +973,9 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
     for obj in resources:
         uid = obj["metadata"]["uid"]
         kind = obj["kind"]
+        if kind == "Event":
+            result.events.append(obj)
+            continue
         if kind == "Pod":
             result.observations[uid].append(obj)
             if uid not in active or "spec" not in obj:

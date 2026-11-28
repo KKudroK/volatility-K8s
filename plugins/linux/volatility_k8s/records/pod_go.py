@@ -1,0 +1,305 @@
+"""Read selected core/v1 fields using the kubelet executable's reflected types."""
+
+import re
+import struct
+from datetime import datetime, timedelta
+
+from volatility3.plugins.linux.volatility_k8s.records import kubernetes as k
+
+from volatility3.plugins.linux.volatility_k8s.records import pod_proto as proto
+
+# The JSON/protobuf projection also names each reflected field, except embedded
+# structs (flattened by Kubernetes) and fields with a different Go name.
+METADATA = proto.METADATA
+EMBEDDED = {
+    id(proto.LOCAL_REF): "LocalObjectReference",
+    id(proto.CONTAINER): "EphemeralContainerCommon",
+    id(proto.VOLUME_SOURCE): "VolumeSource",
+}
+ALIASES = {"lastState": "LastTerminationState", "metadata": "ObjectMeta"}
+PHASES = {"Pending", "Running", "Succeeded", "Failed", "Unknown"}
+
+
+class Reader:
+    """Cache immutable reflection descriptors across objects in one process layer."""
+
+    def __init__(self, layer):
+        self.layer = layer
+        self.types = {}
+        self.layouts = {}
+        self.names = {}
+        self.remaining = 10000
+
+    def header(self, typ):
+        if typ not in self.types:
+            raw = self.layer.read(typ, 24)
+            size = struct.unpack_from("<Q", raw)[0]
+            if not 0 < size <= 1 << 16:
+                raise ValueError("invalid reflected type size")
+            self.types[typ] = (raw[23] & 31, size)
+        return self.types[typ]
+
+    def fields(self, typ):
+        if typ not in self.layouts:
+            self.layouts[typ] = k.go_fields(self.layer, typ)
+        return self.layouts[typ]
+
+    def record(self, typ, at, selected):
+        kind, size = self.header(typ)
+        if kind != 25:
+            raise ValueError("expected reflected struct")
+        if typ not in self.names:
+            self.names[typ] = {name.lower(): f for name, f in self.fields(typ).items()}
+        layout = self.names[typ]
+        result = {}
+        for entry in selected.values():
+            key, form = (entry, str) if isinstance(entry, str) else entry
+            field = EMBEDDED.get(id(form)) if key is None else ALIASES.get(key, key)
+            if not field or field.lower() not in layout:
+                continue
+            child, offset = layout[field.lower()]
+            try:
+                if offset + self.header(child)[1] > size:
+                    continue
+                value = self.value(child, at + offset, form)
+            except k.ERRORS:
+                continue
+            if value is None or value == "":
+                continue
+            if key is None:
+                result.update(value)
+            else:
+                result[key] = value
+        return result
+
+    def value(self, typ, at, form):
+        self.remaining -= 1
+        if self.remaining <= 0:
+            raise ValueError("Go object read budget exceeded")
+        kind, size = self.header(typ)
+        if kind == 22 and size == 8:
+            ptr = k.qword(self.layer, at)
+            if ptr:
+                # Kubernetes projections contain at most one pointer at each edge.
+                target = k.qword(self.layer, typ + 48)
+                if self.header(target)[0] != 22:
+                    return self.value(target, ptr, form)
+        elif form is str and kind == 24 and size == 16:
+            return k.go_string(self.layer, at, k.LIMIT)
+        elif (form == "int32" and (kind, size) == (5, 4)) or (
+            form == "int64" and (kind, size) == (6, 8)
+        ):
+            return int.from_bytes(self.layer.read(at, size), "little", signed=True)
+        elif form is bool and kind == 1 and size == 1:
+            flag = self.layer.read(at, 1)[0]
+            if flag in (0, 1):
+                return bool(flag)
+        elif isinstance(form, list) and kind == 23 and size == 24:
+            ptr, length, cap = struct.unpack("<QQQ", self.layer.read(at, 24))
+            if not 0 <= length <= cap <= 256 or (not ptr and cap):
+                return
+            elem = k.qword(self.layer, typ + 48)
+            stride = self.header(elem)[1]
+            values = [
+                self.value(elem, ptr + n * stride, form[0]) for n in range(length)
+            ]
+            if all(v is not None and v != {} for v in values):
+                return values
+        elif form in ("stringMap", "quantityMap") and kind == 21 and size == 8:
+            return self.string_keyed_map(
+                typ, at, str if form == "stringMap" else "Quantity"
+            )
+        elif isinstance(form, dict) and kind == 25:
+            return self.record(typ, at, form)
+        elif kind == 25 and form == "Time":
+            return self.timestamp(typ, at)
+        elif kind == 25 and form == "Quantity":
+            return self.quantity(typ, at)
+
+    def quantity(self, typ, at):
+        # resource.Quantity.s is its cached canonical serialization.
+        cached = self.record(typ, at, {1: "s"}).get("s", "")
+        if re.fullmatch(
+            r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+|[numkKMGTPE]i?)?", cached
+        ):
+            return cached
+
+        # A deep copy can clear the cached string. Decode exact integer
+        # BinarySI quantities only when the alternate inf.Dec is nil.
+        fields = self.fields(typ)
+        d_type, d_off = fields["d"]
+        ptr_type, ptr_off = self.fields(d_type)["Dec"]
+        if self.header(ptr_type) != (22, 8) or k.qword(
+            self.layer, at + d_off + ptr_off
+        ):
+            return
+        exact = self.record(
+            typ,
+            at,
+            {1: "format", 2: ("i", {1: ("value", "int64"), 2: ("scale", "int32")})},
+        )
+        amount = exact.get("i", {})
+        if (
+            exact.get("format") == "BinarySI"
+            and amount.get("scale") == 0
+            and "value" in amount
+        ):
+            value = amount["value"]
+            for power, suffix in reversed(
+                tuple(enumerate(("", "Ki", "Mi", "Gi", "Ti", "Pi", "Ei")))
+            ):
+                unit = 1024**power
+                if value and value % unit == 0:
+                    return f"{value // unit}{suffix}"
+            return "0"
+
+    def timestamp(self, typ, at):
+        # metav1.Time embeds time.Time. Go time/time.go stores either seconds
+        # since year 1 in ext or a monotonic-tagged wall offset since 1885.
+        inner, off = self.fields(typ)["Time"]
+        layout = self.fields(inner)
+        wall_type, wall_off = layout["wall"]
+        ext_type, ext_off = layout["ext"]
+        if self.header(wall_type) != (11, 8) or self.header(ext_type) != (6, 8):
+            return
+        wall = k.qword(self.layer, at + off + wall_off)
+        ext = struct.unpack("<q", self.layer.read(at + off + ext_off, 8))[0]
+        if wall & ((1 << 30) - 1) >= 1_000_000_000:
+            return
+        if wall >> 63:
+            epoch = datetime(1885, 1, 1)
+            seconds = (wall >> 30) & ((1 << 33) - 1)
+        else:
+            epoch = datetime(1, 1, 1)
+            seconds = ext
+            if wall >> 30 or (not wall and not ext):
+                return
+        try:
+            return (epoch + timedelta(seconds=seconds)).isoformat() + "Z"
+        except OverflowError:
+            return
+
+    def string_keyed_map(self, typ, at, form):
+        # internal/abi.SwissMapType: match the reflected ctrl/slots, slot
+        # element and offsets before interpreting the runtime map header.
+        obj = k.qword(self.layer, at)
+        key, elem, group = struct.unpack("<QQQ", self.layer.read(typ + 48, 24))
+        stride_group, stride, elem_off = struct.unpack(
+            "<QQQ", self.layer.read(typ + 80, 24)
+        )
+        if self.header(key) != (24, 16) or self.header(group) != (25, stride_group):
+            return
+        layout = self.fields(group)
+        ctrl_type, ctrl_off = layout["ctrl"]
+        slots, slot_off = layout["slots"]
+        slot = k.qword(self.layer, slots + 48)
+        if (
+            self.header(ctrl_type) != (11, 8)
+            or ctrl_off != 0
+            or slot_off != 8
+            or (form is str and self.header(elem) != (24, 16))
+            or self.header(slots) != (17, 8 * stride)
+            or k.qword(self.layer, slots + 64) != 8
+            or self.header(slot) != (25, stride)
+            or self.fields(slot) != {"key": (key, 0), "elem": (elem, elem_off)}
+            or elem_off + self.header(elem)[1] > stride
+            or slot_off + 8 * stride > stride_group
+        ):
+            return
+        if not obj:
+            return {}
+        used, _, ptr, directory, depth, shift, writing = struct.unpack(
+            "<QQQQBBB", self.layer.read(obj, 35)
+        )
+        if used > 4096 or writing or (not ptr and (used or directory)):
+            return
+        result = {}
+        for entries, start, count in self.map_tables(
+            ptr, directory, depth, shift, used
+        ):
+            before = len(result)
+            for n in range(count):
+                base = start + n * stride_group
+                for i, ctrl in enumerate(self.layer.read(base + ctrl_off, 8)):
+                    if ctrl == 0x80 or (directory and ctrl == 0xFE):
+                        continue
+                    if ctrl & 0x80:
+                        return
+                    entry = base + slot_off + i * stride
+                    name = k.go_string(self.layer, entry, 1024)
+                    value = self.value(elem, entry + elem_off, form)
+                    if not name or name in result or value is None:
+                        return
+                    result[name] = value
+            if len(result) - before != entries:
+                return
+        return result if len(result) == used else None
+
+    def map_tables(self, ptr, directory, depth, shift, used):
+        # internal/runtime/maps.Map: small maps store one group directly.
+        # Larger maps have an extendible hash directory. Validate each table's
+        # self index, alias range, power-of-two capacity and group count.
+        if not directory:
+            if used > 8 or depth:
+                raise ValueError("invalid small Swiss map")
+            if ptr:
+                yield used, ptr, 1
+            return
+        if depth > 8 or directory != 1 << depth or shift != 64 - depth:
+            raise ValueError("invalid Swiss map directory")
+        tables = struct.unpack(f"<{directory}Q", self.layer.read(ptr, 8 * directory))
+        i = total_slots = 0
+        while i < directory:
+            used, cap, growth, local, index, groups, mask = struct.unpack(
+                "<HHHBxqQQ", self.layer.read(tables[i], 32)
+            )
+            if (
+                not groups
+                or index != i
+                or local > depth
+                or not 8 <= cap <= 1024
+                or cap & (cap - 1)
+                or (mask + 1) * 8 != cap
+                or used + growth > cap
+            ):
+                raise ValueError("invalid Swiss map table")
+            aliases = 1 << (depth - local)
+            if i % aliases or tables[i : i + aliases] != (tables[i],) * aliases:
+                raise ValueError("invalid Swiss map table aliases")
+            total_slots += cap
+            if total_slots > 8192:
+                raise ValueError("oversized Swiss map")
+            yield used, groups, mask + 1
+            i += aliases
+
+    def pod(self, base, layout, identity):
+        self.remaining = 10000
+        parts = {}
+        for field, selected in (
+            ("Spec", proto.SPEC),
+            ("Status", proto.STATUS),
+            ("ObjectMeta", METADATA),
+        ):
+            try:
+                typ, offset = layout[field]
+                parts[field] = self.record(typ, base + offset, selected)
+            except k.ERRORS:
+                parts[field] = {}
+        spec, status = parts["Spec"], parts["Status"]
+        # A UID can also occur in a detached ObjectMeta. Require additional
+        # evidence from an adjacent PodSpec or PodStatus at the reflected offsets.
+        names = k.declared_container_names(spec) if spec.get("containers") else None
+        if status.get("phase") not in PHASES:
+            status.pop("phase", None)
+            if not names:
+                return
+        obj = {
+            "kind": "Pod",
+            "metadata": {**identity, **parts["ObjectMeta"]},
+            "status": status,
+        }
+        if spec:
+            obj["_inspection_spec"] = spec
+        if names is not None:
+            obj["_declared_containers"] = names
+        return obj

@@ -9,6 +9,7 @@ from volatility3.plugins.linux import mountinfo, pslist
 from volatility3.plugins.linux.volatility_k8s import output, workload_index
 from volatility3.plugins.linux.volatility_k8s.analysis import (
     execution,
+    inspection,
     network,
     recovery,
     storage,
@@ -31,7 +32,7 @@ FEATURES = {
     ),
     "describe_pods": (
         "pod_details",
-        "Describe Pod configuration, container attempts and status",
+        "Inspect Pod configuration, containers, status, events and their memory sources",
     ),
     "container_process_tree": (
         "process_lineage",
@@ -80,7 +81,7 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
     """Recover Kubernetes workload evidence. Combine feature flags or omit them for the full report."""
 
     _required_framework_version = (2, 13, 0)
-    _version = (0, 6, 0)
+    _version = (0, 7, 0)
 
     @classmethod
     def get_requirements(cls):
@@ -105,7 +106,7 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
             ),
             requirements.StringRequirement(
                 name="pod",
-                description="Show evidence for this full Pod UID",
+                description="Select a full Pod UID, or an exact Pod name with --describe-pods alone",
                 optional=True,
             ),
             *(
@@ -159,6 +160,9 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
             catalog.metadata_files(inputs.matches_file),
             inputs=inputs,
         )
+        if items == {"pod_details"}:
+            yield from inspection.reports(metadata, index, self.config.get("pod"))
+            return
         if items == {"workload_attribution"}:
             yield from metadata.pod_process_rows(index, self.config.get("pod"))
             return
@@ -185,4 +189,9 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
         pod = self.config.get("pod")
         if items == {"workload_attribution"}:
             return output.pod_grid(self._rows(items))
+        if items == {"pod_details"}:
+            return renderers.TreeGrid(
+                [("Pod Inspection", str)],
+                ((0, (report,)) for report in self._rows(items)),
+            )
         return output.tree_grid(self._rows(items or ALL_ITEMS), pod)
