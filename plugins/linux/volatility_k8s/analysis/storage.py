@@ -212,36 +212,53 @@ def file_identity(inode, mask):
     return (int(inode.i_sb) & mask, inode.vol.offset & mask)
 
 
-def observed_file(fd, tree, mask):
-    sb, address = file_identity(fd.inode, mask)
-    ptr = int(fd.file.get_vfsmnt()) & mask
+def optional_read(read):
+    try:
+        return read()
+    except kernel.READ_ERRORS:
+        return None
+
+
+def observed_file(fd, tree, mask, access_report=False):
+    def read(field):
+        return optional_read(field) if access_report else field()
+
+    identity = read(lambda: file_identity(fd.inode, mask))
+    sb, address = identity if identity is not None else (None, None)
+    ptr = read(lambda: int(fd.file.get_vfsmnt()) & mask)
     mount = tree.mounts.get(ptr) if tree else None
-    if mount and mount.sb != sb:
+    if mount and (not sb or mount.sb != sb):
         mount = None
-    deleted = bool(is_unlinked(fd.file, fd.inode))
+    deleted = read(lambda: bool(is_unlinked(fd.file, fd.inode)))
     path = fd_path(fd.path, deleted)
-    return dict(
+    flags = read(lambda: int(fd.file.f_flags))
+    data = dict(
         fd=fd.number,
         path=path,
-        mode=open_mode(int(fd.file.f_flags)),
+        mode=open_mode(flags) if flags is not None else None,
         deleted=deleted,
-        inode=int(fd.inode.i_ino),
+        inode=read(lambda: int(fd.inode.i_ino)),
         inode_va=address,
         superblock=sb,
-        mount_id=int(mount.info.mnt_id) if mount and mount.info else None,
-        visible_path=tree.visible(ptr, int(fd.file.get_dentry()) & mask)
-        if mount and not deleted
+        mount_id=read(lambda: int(mount.info.mnt_id)) if mount and mount.info else None,
+        visible_path=read(lambda: tree.visible(ptr, int(fd.file.get_dentry()) & mask))
+        if mount and deleted is False
         else None,
-    ), mount
+    )
+    if access_report:
+        data["flags"] = flags
+    return data, mount
 
 
 class Observations:
-    def __init__(self, index, catalog, metadata, files):
+    def __init__(self, index, catalog, metadata, files, *, access_report=False):
         self.mounts, self.files, self.errors = (
             defaultdict(list),
             defaultdict(list),
             defaultdict(list),
         )
+        self.fd_table_errors = set()
+        self.mount_errors = catalog.errors if access_report else {}
         mount_owners, file_owners = defaultdict(set), defaultdict(set)
         mount_bindings, bound_owners = {}, defaultdict(set)
         # Tasks sharing a mount namespace and root need the same visibility walk.
@@ -250,9 +267,9 @@ class Observations:
             if record.owner.status != "workload":
                 continue
             owner = (record.owner.uid, record.owner.cid)
-            if owner not in declarations_by_owner:
+            if owner not in declarations_by_owner and not access_report:
                 declarations_by_owner[owner] = declarations(record, metadata)
-            declared = declarations_by_owner[owner]
+            declared = declarations_by_owner.get(owner, {})
             tree = catalog.by_task.get(address)
             if tree and tree.scope not in geometries:
                 visible = []
@@ -288,20 +305,45 @@ class Observations:
                         mount_bindings[address, m.vfs] = pair
                         bound_owners[pair].add(owner)
                 self.mounts[address].append((m, data))
-                mount_owners[m.sb, m.root_dentry].add(owner)
-            for fd in files[address].entries if files is not None else ():
-                if not stat.S_ISREG(fd.mode):
+                if not access_report:
+                    mount_owners[m.sb, m.root_dentry].add(owner)
+            if files is None:
+                continue
+            if access_report and files[address].error:
+                self.fd_table_errors.add(address)
+            for fd in files[address].entries:
+                if not stat.S_ISREG(fd.mode) and not (
+                    access_report
+                    and (
+                        fd.error
+                        or stat.S_IFMT(fd.mode)
+                        in (stat.S_IFDIR, stat.S_IFBLK, stat.S_IFCHR, stat.S_IFLNK)
+                        or (
+                            stat.S_ISFIFO(fd.mode)
+                            and fd.path
+                            and fd.path.startswith("/")
+                        )
+                    )
+                ):
                     continue
                 try:
-                    data, m = observed_file(fd, tree, catalog.mask)
-                    if not data["deleted"]:
+                    data, m = observed_file(fd, tree, catalog.mask, access_report)
+                    if (
+                        data["superblock"]
+                        and data["deleted"] is False
+                        and not access_report
+                    ):
                         data["host_aliases"] = catalog.aliases(
                             data["superblock"], int(fd.file.get_dentry()) & catalog.mask
                         )
                     self.files[address].append((fd, m, data))
-                    file_owners[data["superblock"], data["inode_va"]].add(owner)
+                    if not access_report and data["superblock"] and data["inode_va"]:
+                        file_owners[data["superblock"], data["inode_va"]].add(owner)
                 except kernel.READ_ERRORS as exc:
                     self.errors[address].append((fd.number, kernel.failure_reason(exc)))
+
+        if access_report:
+            return
 
         def mount_holders(address, m):
             root = mount_owners[m.sb, m.root_dentry]

@@ -8,6 +8,7 @@ from volatility3.framework.symbols.linux.utilities import modules
 from volatility3.plugins.linux import mountinfo, pslist
 from volatility3.plugins.linux.volatility_k8s import output, workload_index
 from volatility3.plugins.linux.volatility_k8s.analysis import (
+    access,
     execution,
     inspection,
     isolation,
@@ -57,7 +58,7 @@ FEATURES = {
     ),
     "pod_file_access": (
         "storage_access",
-        "Connect open file descriptors to Pod volumes",
+        "Inspect container mounts, host filesystem exposure, open files and shared storage",
     ),
     "recover_pod_files": (
         "file_recovery",
@@ -86,6 +87,7 @@ REPORT_TITLES = {
     "process_lineage": "Process Execution",
     "namespace_isolation": "Namespace Isolation",
     "volume_mapping": "Volume Inspection",
+    "storage_access": "Storage Access",
 }
 
 
@@ -93,7 +95,7 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
     """Recover Kubernetes workload evidence. Combine feature flags or omit them for the full report."""
 
     _required_framework_version = (2, 13, 0)
-    _version = (0, 11, 0)
+    _version = (0, 12, 0)
 
     @classmethod
     def get_requirements(cls):
@@ -156,7 +158,7 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
                 yield from workloads.rows(record)
             if "process_lineage" in items and single != "process_lineage":
                 yield from execution.lineage(self.context, record)
-            if fd_items:
+            if fd_items and single != "storage_access":
                 yield from execution.fd_rows(
                     record, files[address], None if full else fd_items
                 )
@@ -203,6 +205,12 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
             yield from metadata.rows(index, None if full else items)
         if items & network.ITEMS:
             yield from network.rows(self.context, kernel, index, files, metadata, items)
+        if single == "storage_access":
+            observed = storage.Observations(
+                index, catalog, metadata, files, access_report=True
+            )
+            yield from access.reports(metadata, index, observed, self.config.get("pod"))
+            return
         if items & STORAGE_ITEMS:
             storage_files = (
                 files if items & {"storage_access", "file_recovery"} else None
