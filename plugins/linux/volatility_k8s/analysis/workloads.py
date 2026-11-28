@@ -122,6 +122,7 @@ class MetadataInputs:
             {"process_lineage"},
             {"namespace_isolation"},
             {"process_security_context"},
+            {"socket_connections"},
         ) or items & {
             "workload_attribution",
             "pod_details",

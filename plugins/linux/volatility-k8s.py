@@ -10,6 +10,7 @@ from volatility3.plugins.linux.volatility_k8s import output, workload_index
 from volatility3.plugins.linux.volatility_k8s.analysis import (
     access,
     artifacts,
+    communication,
     execution,
     inspection,
     isolation,
@@ -70,7 +71,10 @@ FEATURES = {
         "pod_network_topology",
         "Inspect Pod sandboxes, network namespaces, interfaces, peers and routing",
     ),
-    "pod_sockets": ("socket_connections", "Show socket endpoints and owning processes"),
+    "pod_sockets": (
+        "socket_connections",
+        "Inspect Pod sockets, listening ports, communication peers and UNIX socket paths",
+    ),
     "service_dns": (
         "dns_service_discovery",
         "Match recovered DNS responses to Services",
@@ -92,6 +96,7 @@ REPORT_TITLES = {
     "storage_access": "Storage Access",
     "file_recovery": "Ephemeral Storage and Artifacts",
     "pod_network_topology": "Pod Network Topology",
+    "socket_connections": "Pod Communication",
 }
 
 
@@ -99,7 +104,7 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
     """Recover Kubernetes workload evidence. Combine feature flags or omit them for the full report."""
 
     _required_framework_version = (2, 13, 0)
-    _version = (0, 14, 0)
+    _version = (0, 15, 0)
 
     @classmethod
     def get_requirements(cls):
@@ -162,7 +167,7 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
                 yield from workloads.rows(record)
             if "process_lineage" in items and single != "process_lineage":
                 yield from execution.lineage(self.context, record)
-            if fd_items and single != "storage_access":
+            if fd_items and single not in ("storage_access", network.SOCKETS):
                 yield from execution.fd_rows(
                     record, files[address], None if full else fd_items
                 )
@@ -210,6 +215,11 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
         if single == network.TOPOLOGY:
             yield from topology.reports(
                 self.context, kernel, index, metadata, self.config.get("pod")
+            )
+            return
+        if single == network.SOCKETS:
+            yield from communication.reports(
+                self.context, kernel, index, files, metadata, self.config.get("pod")
             )
             return
         if items & network.ITEMS:

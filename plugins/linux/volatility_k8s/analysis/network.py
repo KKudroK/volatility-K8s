@@ -440,18 +440,13 @@ def collect_sockets(context, module, index, files):
     return SocketInventory(decoded, observations, holders, tuples, sockets_by_address)
 
 
-def socket_rows(
-    context, module, index, files, topology, metadata, inventory=None, assigned=None
-):
-    if inventory is None:
-        inventory = collect_sockets(context, module, index, files)
-    decoded, observations, holders, tuples, sockets_by_address = inventory
-    if assigned is None:
-        assigned = namespace_addresses(topology)
+def enrich_sockets(index, topology, metadata, inventory, assigned, service_ports=None):
+    decoded, _, holders, tuples, sockets_by_address = inventory
     owners = defaultdict(set)
     for uid, ns in pod_netns(index, topology):
         owners[ns].add(uid)
-    service_ports = services.port_index(metadata)
+    if service_ports is None:
+        service_ports = services.port_index(metadata)
     # Resolve each decoded socket once. FD rows reuse these facts while
     # carrying the specific owning task and descriptor.
     for socket in decoded.values():
@@ -517,6 +512,17 @@ def socket_rows(
                     "basis": "Service ClusterIP and port",
                 }
 
+
+def socket_rows(
+    context, module, index, files, topology, metadata, inventory=None, assigned=None
+):
+    if inventory is None:
+        inventory = collect_sockets(context, module, index, files)
+    if assigned is None:
+        assigned = namespace_addresses(topology)
+    enrich_sockets(index, topology, metadata, inventory, assigned)
+
+    _, observations, holders, _, _ = inventory
     for record, identity, holder, socket in observations:
         value = {**socket, **holder, "holders": holders[identity]}
         issues = socket.get("issues") or {}
@@ -540,16 +546,20 @@ def socket_rows(
         )
 
 
+def collect_topology(context, module, index):
+    try:
+        return networking.collect(context, module, index)
+    except kernel.READ_ERRORS as exc:
+        return networking.Topology(
+            issues={"kernel topology": kernel.failure_reason(exc)}
+        )
+
+
 def rows(context, module, index, files, metadata, items=None):
     items = ITEMS if items is None else ITEMS.intersection(items)
     needs_addresses = SOCKETS in items or services.ITEM in items
     if TOPOLOGY in items or needs_addresses:
-        try:
-            topology = networking.collect(context, module, index)
-        except kernel.READ_ERRORS as exc:
-            topology = networking.Topology(
-                issues={"kernel topology": kernel.failure_reason(exc)}
-            )
+        topology = collect_topology(context, module, index)
         if TOPOLOGY in items:
             yield from topology_rows(index, topology, metadata)
 
