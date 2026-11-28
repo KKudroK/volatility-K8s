@@ -12,10 +12,30 @@ def capability(mask):
     return sum(int(word) << (32 * i) for i, word in enumerate(words))
 
 
-def rows(record):
+def seccomp_filter(task):
+    seccomp = task.seccomp
+    mode = int(seccomp.mode)
+    count = getattr(seccomp, "filter_count", None)
+    if count is not None:
+        attached = int(count.counter)
+        if attached < 0 or (attached > 0) != (mode == 2):
+            raise ValueError("seccomp filter count contradicts mode")
+    if mode in (0, 1) and not seccomp.filter:
+        return "NONE"
+    if (
+        mode == 2
+        and seccomp.filter
+        and seccomp.filter.prog
+        and int(seccomp.filter.prog.len) > 0
+    ):
+        return "ATTACHED"
+    raise ValueError("inconsistent seccomp mode and filter")
+
+
+def rows(record, modules=None):
     item = "process_security_context"
     task = record.task
-    for field in ("uid", "euid", "gid", "egid"):
+    for field in ("uid", "euid", "gid", "egid", "suid", "fsuid", "sgid", "fsgid"):
 
         def read_id(field=field):
             value = getattr(task.cred, field)
@@ -51,3 +71,22 @@ def rows(record):
         record.location,
         lambda: int(task.member("atomic_flags")) & 1,
     )
+    yield record.read(
+        item,
+        "seccomp_filter",
+        "task.seccomp.filter.prog",
+        record.location,
+        lambda: seccomp_filter(task),
+    )
+    if modules is not None:
+        for name, field in (
+            ("apparmor", "apparmor_profile"),
+            ("selinux", "selinux_context"),
+        ):
+            yield record.read(
+                item,
+                field,
+                f"lsm_names, task.cred.security ({name})",
+                record.location,
+                lambda name=name: modules.label(name, task),
+            )

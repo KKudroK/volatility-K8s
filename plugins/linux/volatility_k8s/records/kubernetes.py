@@ -162,14 +162,9 @@ def parse(kind, data, version=None):
         return obj
     spec = sub(root, 2)
     if kind == "PersistentVolumeClaim":
-        obj["spec"] = strings(spec, {"volumeName": 3})
+        obj.update(pod_proto.project(root, pod_proto.CLAIM, fields))
     elif kind == "PersistentVolume":
-        src = sub(spec, 2)
-        result = {"claimRef": strings(sub(spec, 4), REF)}
-        for n, k in [(3, "hostPath"), (20, "local")]:
-            if n in src:
-                result[k] = strings(sub(src, n), {"path": 1})
-        obj["spec"] = result
+        obj.update(pod_proto.project(root, pod_proto.PERSISTENT_VOLUME, fields))
     elif kind == "Service":
         ports = []
         for p in children(spec, 1):
@@ -295,7 +290,7 @@ def go_slices(layer, base, field):
         yield ptr + i * stride, layout
 
 
-def go_layouts(context, layer, exe, pod_list=False):
+def resource_layouts(context, layer, exe):
     name_refs = {
         struct.pack("<Q", p - 1)
         for p, _ in scan(context, layer, [b"\x08TypeMeta"], exe)
@@ -314,18 +309,23 @@ def go_layouts(context, layer, exe, pod_list=False):
             if not {"UID", "Name", "Namespace", "ResourceVersion"} <= meta.keys():
                 continue
             spec = go_fields(layer, pod["Spec"][0])
-            if not {"Volumes", "Containers", "InitContainers"} <= spec.keys():
-                continue
-            try:
-                st = go_fields(layer, pod["Status"][0])
-            except ERRORS:
-                st = {}
-            if {"Phase", "ContainerStatuses", "Conditions", "PodIP"} <= st.keys():
-                yield addr, pod, meta, st
-            elif pod_list:
-                yield addr, pod, meta, {}
+            yield addr, pod, meta, spec
         except ERRORS:
             continue
+
+
+def go_layouts(context, layer, exe, pod_list=False):
+    for addr, pod, meta, spec in resource_layouts(context, layer, exe):
+        if not {"Volumes", "Containers", "InitContainers"} <= spec.keys():
+            continue
+        try:
+            st = go_fields(layer, pod["Status"][0])
+        except ERRORS:
+            st = {}
+        if {"Phase", "ContainerStatuses", "Conditions", "PodIP"} <= st.keys():
+            yield addr, pod, meta, st
+        elif pod_list:
+            yield addr, pod, meta, {}
 
 
 def go_container_statuses(layer, base_status, field):
@@ -684,9 +684,40 @@ def json_shape(value, schema):
     return type(value) is schema
 
 
+STORAGE_SCHEMAS = {
+    "PersistentVolume": pod_proto.PERSISTENT_VOLUME,
+    "PersistentVolumeClaim": pod_proto.CLAIM,
+}
+
+
 def json_resource(obj, comm=None, uids=()):
-    """Accept a complete typed Pod/Event or a cgroup-anchored untyped kubelet Pod."""
-    if not isinstance(obj, dict) or not events.identity(obj.get("metadata")):
+    """Accept typed resources or a cgroup-anchored untyped kubelet Pod."""
+    if not isinstance(obj, dict):
+        return
+    kind = obj.get("kind")
+    if isinstance(kind, str) and kind in STORAGE_SCHEMAS:
+        meta = obj.get("metadata")
+        if (
+            obj.get("apiVersion") != "v1"
+            or not isinstance(meta, dict)
+            or not containerd.valid(containerd.UID, meta.get("uid"))
+            or not isinstance(meta.get("name"), str)
+            or not meta["name"]
+            or (
+                not events.identity(meta)
+                if kind == "PersistentVolumeClaim"
+                else bool(meta.get("namespace"))
+            )
+            or not isinstance(obj.get("spec"), dict)
+            or not json_shape(obj, STORAGE_SCHEMAS[kind])
+        ):
+            return
+        return {
+            key: obj[key]
+            for key in ("kind", "apiVersion", "metadata", "spec", "status")
+            if key in obj
+        }
+    if not events.identity(obj.get("metadata")):
         return
     kind, version = obj.get("kind"), obj.get("apiVersion")
     if kind == "Event" and version in ("v1", events.GROUP):
@@ -761,7 +792,9 @@ def memory_records(context, layer, sections, comm, uids, kinds=KINDS):
         marks = {mark: kind for mark, kind in MARKERS.items() if kind in kinds}
     if comm == "kubelet" and "Pod" in kinds:
         marks[PATCH_MARK] = "patch"
-    describe = "Event" in kinds and comm != "containerd"
+    describe = comm != "containerd" and (
+        "Event" in kinds or bool(STORAGE_SCHEMAS.keys() & kinds)
+    )
     if not marks:
         return
     scanner = (

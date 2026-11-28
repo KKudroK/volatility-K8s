@@ -15,6 +15,7 @@ EMBEDDED = {
     id(proto.LOCAL_REF): "LocalObjectReference",
     id(proto.CONTAINER): "EphemeralContainerCommon",
     id(proto.VOLUME_SOURCE): "VolumeSource",
+    id(proto.PV_SOURCE): "PersistentVolumeSource",
 }
 ALIASES = {"lastState": "LastTerminationState", "metadata": "ObjectMeta"}
 PHASES = {"Pending", "Running", "Succeeded", "Failed", "Unknown"}
@@ -303,3 +304,115 @@ class Reader:
         if names is not None:
             obj["_declared_containers"] = names
         return obj
+
+
+def valid_storage(kind, spec, status):
+    modes = spec.get("accessModes")
+    if not modes or not set(modes) <= {
+        "ReadWriteOnce",
+        "ReadOnlyMany",
+        "ReadWriteMany",
+        "ReadWriteOncePod",
+    }:
+        return False
+    phase = status.get("phase")
+    if kind == "PersistentVolumeClaim":
+        return phase in ("Pending", "Bound", "Lost")
+    return phase in (
+        "Pending",
+        "Available",
+        "Bound",
+        "Released",
+        "Failed",
+    ) and k.events.identity(spec.get("claimRef"))
+
+
+def storage_objects(context, layer, exe, heap, resources):
+    """Follow Pod claim names, then claim targets, to reflected full API objects."""
+    targets = {
+        (
+            o["metadata"].get("namespace"),
+            (v.get("persistentVolumeClaim") or {}).get("claimName"),
+        )
+        for o in resources
+        if o["kind"] == "Pod" and not o.get("_historical")
+        for v in (o.get("spec", o.get("_inspection_spec", {})).get("volumes") or ())
+    }
+    targets = {(ns, name) for ns, name in targets if ns and name}
+    if not targets:
+        return
+    layouts = {}
+    for _, top, meta, spec in k.resource_layouts(context, layer, exe):
+        if {"AccessModes", "VolumeName", "Resources"} <= spec.keys():
+            kind = "PersistentVolumeClaim"
+        elif {
+            "PersistentVolumeSource",
+            "ClaimRef",
+            "Capacity",
+            "AccessModes",
+        } <= spec.keys():
+            kind = "PersistentVolume"
+        else:
+            continue
+        layouts.setdefault(kind, []).append((top, meta))
+    claims = [
+        o
+        for o in resources
+        if o["kind"] == "PersistentVolumeClaim" and not o.get("_historical")
+    ]
+    reader = Reader(layer)
+    for kind in ("PersistentVolumeClaim", "PersistentVolume"):
+        if kind == "PersistentVolume":
+            targets = {
+                ("", o["spec"]["volumeName"])
+                for o in claims
+                if (o["metadata"].get("namespace"), o["metadata"]["name"]) in targets
+                and o.get("spec", {}).get("volumeName")
+            }
+        if not targets or kind not in layouts:
+            continue
+        names = {name.encode() for _, name in targets}
+        refs = {}
+        for pos, raw in k.scan(context, layer, names, heap):
+            refs[struct.pack("<QQ", pos, len(raw))] = raw.decode()
+            if len(refs) >= 65536:
+                break
+        schema = k.STORAGE_SCHEMAS[kind]
+        for pos, ref in k.scan(context, layer, refs, heap):
+            if pos % 8:
+                continue
+            for top, meta in layouts[kind]:
+                try:
+                    at = pos - meta["Name"][1]
+                    identity = {
+                        key: k.go_string(layer, at + meta[field][1], 256)
+                        for field, key in (
+                            ("Name", "name"),
+                            ("Namespace", "namespace"),
+                            ("UID", "uid"),
+                            ("ResourceVersion", "resourceVersion"),
+                        )
+                    }
+                    if (
+                        identity["name"] != refs[ref]
+                        or (identity["namespace"], identity["name"]) not in targets
+                        or not k.containerd.valid(k.containerd.UID, identity["uid"])
+                        or not re.fullmatch(r"[0-9]{1,20}", identity["resourceVersion"])
+                    ):
+                        continue
+                    base = at - top["ObjectMeta"][1]
+                    reader.remaining = 10000
+                    obj = {"kind": kind, "metadata": identity}
+                    for number, field in ((2, "Spec"), (3, "Status")):
+                        typ, off = top[field]
+                        obj[field.lower()] = reader.record(
+                            typ, base + off, schema[number][1]
+                        )
+                    if not valid_storage(kind, obj["spec"], obj["status"]):
+                        continue
+                    if kind == "PersistentVolumeClaim":
+                        claims.append(obj)
+                    yield obj, base
+                    break
+                except k.ERRORS:
+                    continue

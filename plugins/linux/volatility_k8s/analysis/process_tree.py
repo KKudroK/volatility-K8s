@@ -8,7 +8,7 @@ from typing import Optional
 
 from volatility3.plugins.linux.volatility_k8s import kernel
 from volatility3.plugins.linux.volatility_k8s.analysis import execution, workloads
-from volatility3.plugins.linux.volatility_k8s.output import printable
+from volatility3.plugins.linux.volatility_k8s.output import cell, printable, text_table
 
 
 @dataclass
@@ -25,10 +25,6 @@ class Process:
 
     def label(self):
         return f"{cell(self.pid)} {self.comm}"
-
-
-def cell(value):
-    return printable(value) if isinstance(value, (int, str)) else "-"
 
 
 def read_process(context, record):
@@ -97,30 +93,6 @@ def tree_lines(roots, children):
         push(children[node.address], prefix + ("    " if last else "│   "))
 
 
-def container_labels(metadata, uid, containers):
-    names = defaultdict(set)
-    for obj in metadata.observations.get(uid, ()):
-        for status in workloads.container_statuses(obj.get("status", {})):
-            if isinstance(status, dict):
-                cid = workloads.full_cid(status.get("containerID"))
-                name = status.get("name")
-                if cid and isinstance(name, str) and name:
-                    names[cid].add(name)
-    for cid in containers:
-        attempt = metadata.attempts.get((uid, cid))
-        if attempt:
-            identity = attempt[0]
-            if cid == identity[2]:
-                names[cid].add("sandbox")
-            elif identity[5]:
-                names[cid].add(identity[5])
-    return {
-        cid: printable(next(iter(values)))
-        for cid, values in names.items()
-        if len(values) == 1
-    }
-
-
 def table_lines(processes):
     header = (
         "CONTAINER",
@@ -131,7 +103,7 @@ def table_lines(processes):
         "START TIME (UTC)",
         "COMMAND",
     )
-    rows = [header]
+    rows = []
     for p in processes:
         rows.append(
             (
@@ -144,16 +116,7 @@ def table_lines(processes):
                 p.command,
             )
         )
-    widths = [max(map(len, column)) for column in zip(*rows)]
-    for pos, row in enumerate(rows):
-        line = (
-            "  ".join(value.ljust(width) for value, width in zip(row[:-1], widths))
-            + "  "
-            + row[-1]
-        )
-        yield line
-        if pos == 0:
-            yield "-" * len(line)
+    yield from text_table(header, rows)
 
 
 def reports(context, index, metadata, pod):
@@ -184,7 +147,7 @@ def reports(context, index, metadata, pod):
                     cross.append(
                         f"{parent.container} {parent.label()} -> {p.container} {p.label()}"
                     )
-        names = container_labels(metadata, uid, groups)
+        names = workloads.container_labels(metadata, uid, groups)
         lines = [
             f"POD: {cell(name.text_value)} ({cell(namespace.text_value)})",
             f"UID: {uid}",

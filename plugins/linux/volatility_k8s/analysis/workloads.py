@@ -12,6 +12,7 @@ from volatility3.plugins.linux.volatility_k8s.kernel import vfs
 from volatility3.plugins.linux.volatility_k8s.records import (
     containerd,
     kine_sqlite,
+    pod_go,
     kubernetes,
 )
 
@@ -108,13 +109,18 @@ class MetadataInputs:
     security: bool = True
     statuses: bool = True
     pod_list: bool = False
+    volume_report: bool = False
 
     @classmethod
     def for_items(cls, items):
         kinds = set()
         if items & {"volume_mapping", "storage_access", "file_recovery"}:
             kinds.update(("Pod", "PersistentVolume", "PersistentVolumeClaim"))
-        if items == {"process_lineage"} or items & {
+        if items in (
+            {"process_lineage"},
+            {"namespace_isolation"},
+            {"process_security_context"},
+        ) or items & {
             "workload_attribution",
             "pod_details",
             "pod_network_topology",
@@ -132,9 +138,11 @@ class MetadataInputs:
             kinds.add("EndpointSlice")
         return cls(
             frozenset(kinds),
-            "process_security_context" in items,
+            "process_security_context" in items
+            and items != {"process_security_context"},
             "pod_details" in items,
             "workload_attribution" in items,
+            items == {"volume_mapping"},
         )
 
     @property
@@ -182,6 +190,30 @@ def full_cid(ref):
         value = ref.split("://", 1)[1]
         if containerd.valid(containerd.FULL_ID, value):
             return value
+
+
+def container_labels(metadata, uid, containers):
+    names = defaultdict(set)
+    for obj in metadata.observations.get(uid, ()):
+        for status in container_statuses(obj.get("status", {})):
+            if isinstance(status, dict):
+                cid = full_cid(status.get("containerID"))
+                name = status.get("name")
+                if cid and isinstance(name, str) and name:
+                    names[cid].add(name)
+    for cid in containers:
+        attempt = metadata.attempts.get((uid, cid))
+        if attempt:
+            identity = attempt[0]
+            if cid == identity[2]:
+                names[cid].add("sandbox")
+            elif identity[5]:
+                names[cid].add(identity[5])
+    return {
+        cid: output.printable(next(iter(values)))
+        for cid, values in names.items()
+        if len(values) == 1
+    }
 
 
 def rank(obj):
@@ -842,7 +874,7 @@ def kine_resources(files, resources, seen, kinds=kubernetes.KINDS):
         obj = kubernetes.decode_envelope(data) if data else None
         if (
             not obj
-            and "Event" in kinds
+            and ("Event" in kinds or kubernetes.STORAGE_SCHEMAS.keys() & kinds)
             and data
             and len(data) <= kubernetes.LIMIT
             and data.lstrip().startswith(b"{")
@@ -969,10 +1001,21 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
             heap,
             result.names,
             inputs.pod_list,
-            inspect_pod="Event" in inputs.kinds,
+            inspect_pod=inputs.volume_report or "Event" in inputs.kinds,
         ):
             location = f"kubelet PID {pid}, " + obj.pop("_location")
             accept_resource(obj, obj.pop("_source"), location, resources, seen)
+        if inputs.volume_report:
+            for obj, address in pod_go.storage_objects(
+                context, layer, exe, heap, resources
+            ):
+                accept_resource(
+                    obj,
+                    "kubelet Go " + obj["kind"],
+                    f"kubelet PID {pid}, process VA {address:#x}",
+                    resources,
+                    seen,
+                )
     latest = {}
     for obj in resources:
         uid = obj["metadata"]["uid"]
