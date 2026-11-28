@@ -22,28 +22,7 @@ class EvidenceRow(NamedTuple):
     reason: TextValue = renderers.NotApplicableValue()
 
 
-class _ShortID(str):
-    """Format compactly for the CLI while preserving the full ID in the grid."""
-
-    def __format__(self, spec):
-        return format(self[:4] + "...", spec)
-
-
 def pod_grid(rows) -> renderers.TreeGrid:
-    def values():
-        for uid, namespace, name, cid, pid, comm in rows:
-            yield (
-                0,
-                (
-                    _ShortID(uid),
-                    namespace,
-                    name,
-                    _ShortID(cid) if isinstance(cid, str) else cid,
-                    pid,
-                    comm,
-                ),
-            )
-
     return renderers.TreeGrid(
         [
             ("POD UID", str),
@@ -53,7 +32,7 @@ def pod_grid(rows) -> renderers.TreeGrid:
             ("PID", int),
             ("COMM", str),
         ],
-        values(),
+        ((0, row) for row in rows),
     )
 
 
