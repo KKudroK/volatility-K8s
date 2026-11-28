@@ -1,11 +1,18 @@
 """Typed evidence rows shared by the workload analyses."""
 
+import json
 from typing import NamedTuple, Union
 
 from volatility3.framework import interfaces, renderers
 
 TextValue = Union[str, interfaces.renderers.BaseAbsentValue]
 IntegerValue = Union[int, interfaces.renderers.BaseAbsentValue]
+
+
+def printable(value):
+    if isinstance(value, str):
+        return "".join(ch if ch.isprintable() else ascii(ch)[1:-1] for ch in value)
+    return json.dumps(value, sort_keys=True, ensure_ascii=False)
 
 
 class EvidenceRow(NamedTuple):

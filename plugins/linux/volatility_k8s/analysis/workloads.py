@@ -114,7 +114,11 @@ class MetadataInputs:
         kinds = set()
         if items & {"volume_mapping", "storage_access", "file_recovery"}:
             kinds.update(("Pod", "PersistentVolume", "PersistentVolumeClaim"))
-        if items & {"workload_attribution", "pod_details", "pod_network_topology"}:
+        if items == {"process_lineage"} or items & {
+            "workload_attribution",
+            "pod_details",
+            "pod_network_topology",
+        }:
             kinds.add("Pod")
         if items == {"pod_details"}:
             kinds.add("Event")

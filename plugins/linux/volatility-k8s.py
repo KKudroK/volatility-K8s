@@ -11,6 +11,7 @@ from volatility3.plugins.linux.volatility_k8s.analysis import (
     execution,
     inspection,
     network,
+    process_tree,
     recovery,
     storage,
     workloads,
@@ -36,7 +37,7 @@ FEATURES = {
     ),
     "container_process_tree": (
         "process_lineage",
-        "Show process parentage, executables and arguments",
+        "Show each Pod's per-container process tree, executable paths, commands and UTC start times",
     ),
     "pod_isolation": (
         "namespace_isolation",
@@ -81,7 +82,7 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
     """Recover Kubernetes workload evidence. Combine feature flags or omit them for the full report."""
 
     _required_framework_version = (2, 13, 0)
-    _version = (0, 7, 0)
+    _version = (0, 8, 0)
 
     @classmethod
     def get_requirements(cls):
@@ -122,6 +123,7 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
         tasks = pslist.PsList.list_tasks(self.context, self.config["kernel"])
         index = workload_index.build(self.context, tasks)
         full = items == ALL_ITEMS
+        tree_only = items == {"process_lineage"}
         files = None
         fd_items = items & FD_ITEMS
         if items & (
@@ -138,7 +140,7 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
         for address, record in index.items():
             if full:
                 yield from workloads.rows(record)
-            if "process_lineage" in items:
+            if "process_lineage" in items and not tree_only:
                 yield from execution.lineage(self.context, record)
             if fd_items:
                 yield from execution.fd_rows(
@@ -148,7 +150,7 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
                 yield from credentials.rows(record)
         if "namespace_isolation" in items:
             yield from namespaces.rows(kernel, index)
-        if items <= {"process_lineage", "namespace_isolation"}:
+        if not tree_only and items <= {"process_lineage", "namespace_isolation"}:
             return
 
         catalog = mounts.Catalog(self.context, kernel, index)
@@ -160,6 +162,11 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
             catalog.metadata_files(inputs.matches_file),
             inputs=inputs,
         )
+        if tree_only:
+            yield from process_tree.reports(
+                self.context, index, metadata, self.config.get("pod")
+            )
+            return
         if items == {"pod_details"}:
             yield from inspection.reports(metadata, index, self.config.get("pod"))
             return
@@ -189,9 +196,10 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
         pod = self.config.get("pod")
         if items == {"workload_attribution"}:
             return output.pod_grid(self._rows(items))
-        if items == {"pod_details"}:
+        if items in ({"pod_details"}, {"process_lineage"}):
+            column = "Pod Inspection" if "pod_details" in items else "Process Execution"
             return renderers.TreeGrid(
-                [("Pod Inspection", str)],
+                [(column, str)],
                 ((0, (report,)) for report in self._rows(items)),
             )
         return output.tree_grid(self._rows(items or ALL_ITEMS), pod)

@@ -1,9 +1,9 @@
 """Build one UID-scoped kubectl-style report from independently sourced observations."""
 
-import json
 from collections import defaultdict
 
 from volatility3.plugins.linux.volatility_k8s.analysis import workloads
+from volatility3.plugins.linux.volatility_k8s.output import printable
 from volatility3.plugins.linux.volatility_k8s.records import containerd, kubernetes
 
 
@@ -13,12 +13,6 @@ GROUPS = (
     ("Init Containers", "initContainers", "initContainerStatuses"),
     ("Ephemeral Containers", "ephemeralContainers", "ephemeralContainerStatuses"),
 )
-
-
-def printable(value):
-    if isinstance(value, str):
-        return "".join(ch if ch.isprintable() else ascii(ch)[1:-1] for ch in value)
-    return json.dumps(value, sort_keys=True, ensure_ascii=False)
 
 
 def source(obj):
