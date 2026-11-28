@@ -79,11 +79,10 @@ def unique(items):
     return values[0] if len(values) == 1 else None
 
 
-def binding(namespace, name, pvcs, pvs):
-    """Require both halves of a claim binding, including the immutable claim UID."""
-    result = {"pvc": name}
+def bound_resources(namespace, name, pvcs, pvs):
+    """Resolve both halves of a claim binding, including the immutable claim UID."""
     if not namespace or not name:
-        return result
+        return None, None
     claim = unique(
         c
         for c in pvcs
@@ -91,30 +90,43 @@ def binding(namespace, name, pvcs, pvs):
         and c["metadata"].get("name") == name
     )
     if not claim or not claim["metadata"].get("uid"):
-        return result
-    uid = claim["metadata"]["uid"]
-    result.update(pvc_uid=uid, pvc_source=claim.get("_location"))
+        return None, None
     target = (claim.get("spec") or {}).get("volumeName")
     volume = unique(v for v in pvs if target and v["metadata"].get("name") == target)
+    if volume and refers_to_claim(volume, claim):
+        return claim, volume
+    return claim, None
+
+
+def refers_to_claim(volume, claim):
+    ref = (volume.get("spec") or {}).get("claimRef") or {}
+    meta = claim["metadata"]
+    return all(
+        meta.get(key) and ref.get(key) == meta[key]
+        for key in ("namespace", "name", "uid")
+    )
+
+
+def binding(namespace, name, pvcs, pvs):
+    result = {"pvc": name}
+    claim, volume = bound_resources(namespace, name, pvcs, pvs)
+    if claim:
+        result.update(
+            pvc_uid=claim["metadata"]["uid"], pvc_source=claim.get("_location")
+        )
     if volume:
-        spec = volume.get("spec") or {}
-        ref = spec.get("claimRef") or {}
-        if (ref.get("namespace"), ref.get("name"), ref.get("uid")) == (
-            namespace,
-            name,
-            uid,
-        ):
-            source = unique(
-                spec[key]
-                for key in ("hostPath", "local")
-                if isinstance(spec.get(key), dict)
-            )
-            result.update(
-                pv=target,
-                pv_uid=volume["metadata"].get("uid"),
-                pv_source=volume.get("_location"),
-                declared_host_path=(source or {}).get("path"),
-            )
+        spec = volume["spec"]
+        source = unique(
+            spec[key]
+            for key in ("hostPath", "local")
+            if isinstance(spec.get(key), dict)
+        )
+        result.update(
+            pv=volume["metadata"]["name"],
+            pv_uid=volume["metadata"].get("uid"),
+            pv_source=volume.get("_location"),
+            declared_host_path=(source or {}).get("path"),
+        )
     return result
 
 

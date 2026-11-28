@@ -270,19 +270,49 @@ PROJECTION = {
         },
     ),
 }
-PVC_TEMPLATE = {
-    1: ("metadata", METADATA),
+CLAIM_SPEC = {
+    1: ("accessModes", [str]),
+    2: ("resources", RESOURCES),
+    3: "volumeName",
+    4: ("selector", LABEL_SELECTOR),
+    5: "storageClassName",
+    6: "volumeMode",
+}
+PVC_TEMPLATE = {1: ("metadata", METADATA), 2: ("spec", CLAIM_SPEC)}
+CLAIM = {
+    2: ("spec", CLAIM_SPEC),
+    3: (
+        "status",
+        {1: "phase", 2: ("accessModes", [str]), 3: ("capacity", "quantityMap")},
+    ),
+}
+PV_SOURCE = {
+    3: ("hostPath", {1: "path", 2: "type"}),
+    5: ("nfs", {1: "server", 2: "path", 3: ("readOnly", bool)}),
+    20: ("local", {1: "path", 2: "fsType"}),
+    22: (
+        "csi",
+        {
+            1: "driver",
+            2: "volumeHandle",
+            3: ("readOnly", bool),
+            4: "fsType",
+        },
+    ),
+}
+PERSISTENT_VOLUME = {
     2: (
         "spec",
         {
-            1: ("accessModes", [str]),
-            2: ("resources", RESOURCES),
-            3: "volumeName",
-            4: ("selector", LABEL_SELECTOR),
-            5: "storageClassName",
-            6: "volumeMode",
+            1: ("capacity", "quantityMap"),
+            2: (None, PV_SOURCE),
+            3: ("accessModes", [str]),
+            4: ("claimRef", {1: "kind", 2: "namespace", 3: "name", 4: "uid"}),
+            6: "storageClassName",
+            8: "volumeMode",
         },
     ),
+    3: ("status", {1: "phase"}),
 }
 VOLUME_SOURCE = {
     1: ("hostPath", {1: "path", 2: "type"}),

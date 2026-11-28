@@ -16,6 +16,7 @@ from volatility3.plugins.linux.volatility_k8s.analysis import (
     recovery,
     security,
     storage,
+    volumes,
     workloads,
 )
 from volatility3.plugins.linux.volatility_k8s.kernel import (
@@ -52,7 +53,7 @@ FEATURES = {
     ),
     "pod_volumes": (
         "volume_mapping",
-        "Map Pod mounts, host paths and persistent volumes",
+        "Inspect Pod volume sources, container mounts, PVC/PV bindings and host storage paths",
     ),
     "pod_file_access": (
         "storage_access",
@@ -84,6 +85,7 @@ REPORT_TITLES = {
     "pod_details": "Pod Inspection",
     "process_lineage": "Process Execution",
     "namespace_isolation": "Namespace Isolation",
+    "volume_mapping": "Volume Inspection",
 }
 
 
@@ -91,7 +93,7 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
     """Recover Kubernetes workload evidence. Combine feature flags or omit them for the full report."""
 
     _required_framework_version = (2, 13, 0)
-    _version = (0, 10, 0)
+    _version = (0, 11, 0)
 
     @classmethod
     def get_requirements(cls):
@@ -206,6 +208,11 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
                 files if items & {"storage_access", "file_recovery"} else None
             )
             observed = storage.Observations(index, catalog, metadata, storage_files)
+            if single == "volume_mapping":
+                yield from volumes.reports(
+                    metadata, index, observed, self.config.get("pod")
+                )
+                return
             if items & {"volume_mapping", "storage_access"}:
                 yield from observed.rows(index, catalog, items)
             if "file_recovery" in items:
