@@ -785,13 +785,19 @@ def resident_document(layer, pos, lo, end):
             return read_json(layer, pos, end, strict=True)
 
 
-def memory_records(context, layer, sections, comm, uids, kinds=KINDS):
+def memory_records(
+    context, layer, sections, comm, uids, kinds=KINDS, *, sandbox_network=False
+):
+    from volatility3.plugins.linux.volatility_k8s.records import sandbox
+
     if comm == "containerd":
         marks = {containerd.CRI_MARK: "cri"}
     else:
         marks = {mark: kind for mark, kind in MARKERS.items() if kind in kinds}
     if comm == "kubelet" and "Pod" in kinds:
         marks[PATCH_MARK] = "patch"
+    if sandbox_network and comm in ("containerd", "crio"):
+        marks.update(dict.fromkeys(sandbox.STATUS_MARKERS, "sandbox_status"))
     describe = comm != "containerd" and (
         "Event" in kinds or bool(STORAGE_SCHEMAS.keys() & kinds)
     )
@@ -821,9 +827,23 @@ def memory_records(context, layer, sections, comm, uids, kinds=KINDS):
                     continue
                 kind = marks[mark]
                 if kind == "cri":
-                    ident = containerd.cri(read_json(layer, pos, end))
+                    raw = read_json(layer, pos, end, strict=sandbox_network)
+                    ident = containerd.cri(raw)
                     if ident and ident[0] in uids:
                         yield "cri", ident, pos
+                        if sandbox_network and ident[1] == ident[2]:
+                            yield (
+                                "sandbox_network",
+                                (ident[0], ident[2], sandbox.containerd_metadata(raw)),
+                                pos,
+                            )
+                elif kind == "sandbox_status":
+                    fact = sandbox.cri_status(
+                        read_json(layer, pos, end, strict=True),
+                        "CRI-O" if comm == "crio" else "containerd",
+                    )
+                    if fact and fact[0] in uids:
+                        yield "sandbox_network", fact, pos
                 elif kind == "patch":
                     if layer.read(pos + len(mark), 36).decode("ascii") not in uids:
                         continue

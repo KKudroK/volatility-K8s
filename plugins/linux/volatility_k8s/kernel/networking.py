@@ -112,6 +112,26 @@ def _addresses(device, table, mask, issues):
     return list(addresses)
 
 
+def _device_details(layer, device, issues):
+    def mac():
+        # dev_addr is a byte pointer and addr_len describes the link address.
+        length = int(device.addr_len)
+        if not 0 <= length <= 32:
+            raise ValueError("invalid link-layer address length")
+        if length:
+            address = int(device.dev_addr) & layer.address_mask
+            if not address:
+                raise ValueError("link-layer address pointer is null")
+            return layer.read(address, length).hex(":")
+
+    return {
+        "mac": _read(issues, "dev_addr", mac),
+        "mtu": _read(issues, "mtu", lambda: int(device.mtu)),
+        "admin_up": _read(issues, "flags", lambda: bool(int(device.flags) & 1)),
+        "operstate": _read(issues, "operstate", lambda: int(device.operstate)),
+    }
+
+
 def _peer_pointers(vmlinux, devices, mask):
     veths = {
         address: item
@@ -179,9 +199,10 @@ def _links(vmlinux, devices, mask):
             item["issues"]["adj_list.upper"] = kernel.failure_reason(exc)
 
 
-def collect(context, vmlinux, index):
+def collect(context, vmlinux, index, *, details=False):
     result = Topology()
-    mask = context.layers[vmlinux.layer_name].address_mask
+    layer = context.layers[vmlinux.layer_name]
+    mask = layer.address_mask
     table = vmlinux.symbol_table_name
     networks = {}
     init = _read(
@@ -260,6 +281,8 @@ def collect(context, vmlinux, index):
                     "addresses": _addresses(device, table, mask, dev_issues),
                     "issues": dev_issues,
                 }
+                if details:
+                    item.update(_device_details(layer, device, dev_issues))
                 interfaces.append(item)
                 devices[dev_addr] = (address, device, item)
         except kernel.READ_ERRORS as exc:

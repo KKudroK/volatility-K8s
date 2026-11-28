@@ -18,6 +18,7 @@ from volatility3.plugins.linux.volatility_k8s.analysis import (
     recovery,
     security,
     storage,
+    topology,
     volumes,
     workloads,
 )
@@ -67,7 +68,7 @@ FEATURES = {
     ),
     "pod_network": (
         "pod_network_topology",
-        "Show Pod sandboxes, network namespaces and interfaces",
+        "Inspect Pod sandboxes, network namespaces, interfaces, peers and routing",
     ),
     "pod_sockets": ("socket_connections", "Show socket endpoints and owning processes"),
     "service_dns": (
@@ -90,6 +91,7 @@ REPORT_TITLES = {
     "volume_mapping": "Volume Inspection",
     "storage_access": "Storage Access",
     "file_recovery": "Ephemeral Storage and Artifacts",
+    "pod_network_topology": "Pod Network Topology",
 }
 
 
@@ -97,7 +99,7 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
     """Recover Kubernetes workload evidence. Combine feature flags or omit them for the full report."""
 
     _required_framework_version = (2, 13, 0)
-    _version = (0, 13, 0)
+    _version = (0, 14, 0)
 
     @classmethod
     def get_requirements(cls):
@@ -205,6 +207,11 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
             yield from metadata.pod_rows(index, inputs.pod_list)
         if items & {"pod_details", "process_security_context"}:
             yield from metadata.rows(index, None if full else items)
+        if single == network.TOPOLOGY:
+            yield from topology.reports(
+                self.context, kernel, index, metadata, self.config.get("pod")
+            )
+            return
         if items & network.ITEMS:
             yield from network.rows(self.context, kernel, index, files, metadata, items)
         if single == "storage_access":
