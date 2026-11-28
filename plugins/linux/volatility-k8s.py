@@ -43,7 +43,7 @@ FEATURES = {
     ),
     "describe_pods": (
         "pod_details",
-        "Inspect Pod configuration, containers, status, events and their memory sources",
+        "Inspect Pod configuration, containers, status and events",
     ),
     "container_process_tree": (
         "process_lineage",

@@ -58,7 +58,6 @@ def dict_items(value):
 class Report:
     def __init__(self):
         self.lines = []
-        self.sources = {}
 
     def heading(self, label, indent=0):
         if not indent and self.lines:
@@ -66,13 +65,13 @@ class Report:
         self.lines.append(" " * indent + printable(label) + ":")
 
     def show(self, label, values=(), indent=0, formatter=printable):
-        alternatives = defaultdict(list)
-        for value, ref in values:
+        alternatives = {}
+        for value, _ in values:
             if value is None or value == "":
                 continue
             rendered = formatter(value)
             if rendered is not None:
-                alternatives[rendered or "<none>"].append(ref)
+                alternatives[rendered or "<none>"] = None
         prefix = " " * indent
         if label:
             prefix += (printable(label) + ": ").ljust(18)
@@ -82,19 +81,10 @@ class Report:
         if len(alternatives) > 1:
             self.lines.append(prefix + "CONFLICTING EVIDENCE")
             prefix = " " * (indent + 2)
-        for value, refs in alternatives.items():
-            numbers = sorted(
-                {self.sources.setdefault(ref, len(self.sources) + 1) for ref in refs}
-            )
-            tag = " [" + ", ".join(map(str, numbers)) + "]"
-            self.lines.append(
-                prefix + value.replace("\n", "\n" + " " * (indent + 2)) + tag
-            )
+        for value in alternatives:
+            self.lines.append(prefix + value.replace("\n", "\n" + " " * (indent + 2)))
 
     def finish(self):
-        self.heading("Sources")
-        for ref, number in self.sources.items():
-            self.lines.append(f"  [{number}] {printable(ref)}")
         return "\n".join(self.lines) + "\n"
 
 
