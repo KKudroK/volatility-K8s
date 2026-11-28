@@ -114,7 +114,7 @@ class MetadataInputs:
         kinds = set()
         if items & {"volume_mapping", "storage_access", "file_recovery"}:
             kinds.update(("Pod", "PersistentVolume", "PersistentVolumeClaim"))
-        if items == {"process_lineage"} or items & {
+        if items in ({"process_lineage"}, {"namespace_isolation"}) or items & {
             "workload_attribution",
             "pod_details",
             "pod_network_topology",
@@ -182,6 +182,30 @@ def full_cid(ref):
         value = ref.split("://", 1)[1]
         if containerd.valid(containerd.FULL_ID, value):
             return value
+
+
+def container_labels(metadata, uid, containers):
+    names = defaultdict(set)
+    for obj in metadata.observations.get(uid, ()):
+        for status in container_statuses(obj.get("status", {})):
+            if isinstance(status, dict):
+                cid = full_cid(status.get("containerID"))
+                name = status.get("name")
+                if cid and isinstance(name, str) and name:
+                    names[cid].add(name)
+    for cid in containers:
+        attempt = metadata.attempts.get((uid, cid))
+        if attempt:
+            identity = attempt[0]
+            if cid == identity[2]:
+                names[cid].add("sandbox")
+            elif identity[5]:
+                names[cid].add(identity[5])
+    return {
+        cid: output.printable(next(iter(values)))
+        for cid, values in names.items()
+        if len(values) == 1
+    }
 
 
 def rank(obj):

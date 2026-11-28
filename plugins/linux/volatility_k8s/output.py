@@ -15,6 +15,25 @@ def printable(value):
     return json.dumps(value, sort_keys=True, ensure_ascii=False)
 
 
+def cell(value):
+    return printable(value) if isinstance(value, (int, str)) else "-"
+
+
+def text_table(header, data):
+    """Align text columns without shortening values or padding the last column."""
+    rows = [header, *data]
+    widths = [max(map(len, column)) for column in zip(*rows)]
+    for pos, row in enumerate(rows):
+        line = (
+            "  ".join(value.ljust(width) for value, width in zip(row[:-1], widths))
+            + "  "
+            + row[-1]
+        )
+        yield line
+        if pos == 0:
+            yield "-" * len(line)
+
+
 class EvidenceRow(NamedTuple):
     pod_uid: TextValue
     container_id: TextValue

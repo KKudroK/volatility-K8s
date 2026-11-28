@@ -24,9 +24,9 @@ def active_pid_namespace(vmlinux, task):
     return vmlinux.object("upid", offset=offset, absolute=True).ns
 
 
-def observations(vmlinux, record):
+def observations(vmlinux, record, kinds=(*PROXY_FIELDS, "pid", "user")):
     task = record.task
-    for kind in (*PROXY_FIELDS, "pid", "user"):
+    for kind in kinds:
         source = f"task.nsproxy.{PROXY_FIELDS.get(kind)}"
         try:
             if kind == "pid":
