@@ -10,7 +10,13 @@ MEMBERS = {
 }
 
 
-def split_btf_fields(module, table, members=MEMBERS):
+OPTION_FIELDS = {
+    "ovl_fs": ("config", "numlayer", "numdatalayer"),
+    "ovl_config": ("upperdir", "workdir", "lowerdir", "lowerdirs"),
+}
+
+
+def split_btf_fields(module, table, members=MEMBERS, *, partial=False):
     # Linux kernel/bpf/btf.c btf_type_by_id and btf_str_by_offset. Read the
     # kernel's decoded type index and its base/module string tables via the ISF.
     layer = module.context.layers[module.layer_name]
@@ -56,23 +62,27 @@ def split_btf_fields(module, table, members=MEMBERS):
             bits = int(m.offset)
             if key in members[struct] and bits % 8 == 0 and bits < 1 << 24:
                 offsets[key] = bits // 8
-        if set(offsets) == set(members[struct]):
+        if partial or set(offsets) == set(members[struct]):
             fields[struct] = offsets
-    return fields if fields.keys() == members.keys() else {}
+    return fields if partial or fields.keys() == members.keys() else {}
 
 
-def layout(module, module_name="overlay", members=MEMBERS):
+def layout(module, module_name="overlay", members=MEMBERS, *, partial=False):
     try:
         if all(module.has_type(t) for t in members):
             return {
-                t: {k: module.get_type(t).relative_child_offset(k) for k in fields}
+                t: {
+                    k: module.get_type(t).relative_child_offset(k)
+                    for k in fields
+                    if not partial or module.get_type(t).has_member(k)
+                }
                 for t, fields in members.items()
             }
         if module.has_symbol("btf_modules"):
             head = module.object_from_symbol("btf_modules").cast("list_head")
             for entry in head.to_list(module.symbol_table_name + "!btf_module", "list"):
                 if utility.array_to_string(entry.module.name) == module_name:
-                    return split_btf_fields(module, entry.btf, members)
+                    return split_btf_fields(module, entry.btf, members, partial=partial)
     except (*kernel.READ_ERRORS, UnicodeError, KeyError):
         pass
     return {}
@@ -107,3 +117,80 @@ def upper_root(module, root, fields):
     except kernel.READ_ERRORS:
         pass
     return None
+
+
+def mount_options(module, root, fields):
+    """Read the same in-memory paths that the kernel exposes via show_options."""
+    config = fields.get("ovl_config", {})
+    fs = fields.get("ovl_fs", {})
+    if not config or "config" not in fs:
+        return {}
+
+    layer = module.context.layers[module.layer_name]
+
+    def value(typename, address):
+        return int(module.object(typename, offset=address, absolute=True))
+
+    def text(address):
+        try:
+            address = value("pointer", address)
+            if address:
+                data = bytearray()
+                # Keep the legacy colon-separated lowerdir option intact.
+                while len(data) < 1 << 20:
+                    size = min(256, layer.page_size - address % layer.page_size)
+                    raw = layer.read(address, size)
+                    head, end, _ = raw.partition(b"\x00")
+                    data.extend(head)
+                    if end:
+                        return data.decode("utf-8", "surrogateescape") or None
+                    if len(raw) != size:
+                        break
+                    address += size
+        except kernel.READ_ERRORS:
+            pass
+        return None
+
+    try:
+        private = int(root.d_sb.s_fs_info)
+        if not private:
+            return {}
+        options = private + fs["config"]
+    except kernel.READ_ERRORS:
+        return {}
+
+    result = {}
+    for name, field in (
+        ("UpperDir", "upperdir"),
+        ("WorkDir", "workdir"),
+        ("LowerDir", "lowerdir"),
+    ):
+        if field in config:
+            path = text(options + config[field])
+            if path:
+                result[name] = (path,)
+
+    if "lowerdirs" in config:
+        # Linux 6.18 fs/overlayfs/params.c: lowerdirs[0] holds legacy
+        # lowerdir=. With lowerdir+/datadir+ the remaining slots start at 1.
+        try:
+            array = value("pointer", options + config["lowerdirs"])
+            if not array:
+                return result
+            if legacy := text(array):
+                result["LowerDir"] = (legacy,)
+            elif (
+                not value("pointer", array)
+                and {"numlayer", "numdatalayer"} <= fs.keys()
+            ):
+                count = value("unsigned int", private + fs["numlayer"])
+                ndata = value("unsigned int", private + fs["numdatalayer"])
+                if 0 <= ndata < count <= 501:
+                    size = module.get_type("pointer").size
+                    lower = tuple(text(array + i * size) for i in range(1, count))
+                    result["LowerDir"] = lower[: count - ndata - 1]
+                    if ndata:
+                        result["DataDir"] = lower[-ndata:]
+        except kernel.READ_ERRORS:
+            pass
+    return result

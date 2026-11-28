@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from typing import NamedTuple, Optional
 
 from volatility3.framework import renderers
 from volatility3.plugins.linux.volatility_k8s import kernel
@@ -110,7 +111,16 @@ def recoverable_mount(data):
     # A visible nested tmpfs or bind root is sufficient kernel evidence even
     # when no API object survives. A whole host root requires a declaration.
     return bool(
-        data.get("volume_type") in ("emptyDir", "hostPath", "persistentVolumeClaim")
+        data.get("volume_type")
+        in (
+            "emptyDir",
+            "hostPath",
+            "persistentVolumeClaim",
+            "secret",
+            "configMap",
+            "projected",
+            "downwardAPI",
+        )
         or (
             data["path"] != "/"
             and (data["fs_type"] == "tmpfs" or data["mount_root"] not in ("", "/"))
@@ -118,7 +128,17 @@ def recoverable_mount(data):
     )
 
 
-def rows(module, index, catalog, observed, pod, opener):
+class Artifact(NamedTuple):
+    record: object
+    mount: object
+    location: str
+    info: dict
+    result: Optional[dict]
+    error: Optional[str] = None
+    held_error: bool = False
+
+
+def scan(module, index, catalog, observed, pod, opener, *, report=False):
     exported = {}
     walked = set()
     upper_layout = overlay.layout(module)
@@ -130,43 +150,49 @@ def rows(module, index, catalog, observed, pod, opener):
             continue
         tree = catalog.by_task.get(address)
         candidates = []
-        for fd, m, data in observed.files.get(address, ()):
+        for fd, mount, data in observed.files.get(address, ()):
+            info = {
+                "path": data["path"],
+                "fd": fd.number,
+                "origin": "unlinked_open" if data["deleted"] else "open",
+            }
+            if report:
+                visible = data["visible_path"]
+                if visible:
+                    info["path"] = visible
+                info["deleted"] = data["deleted"]
+                info["path_scope"] = "container" if visible else "FD path"
             try:
                 fs = fd.inode.i_sb.get_type()
                 if fs in mounts.VIRTUAL_FS:
                     continue
                 inode = fd.inode
-                info = {
-                    "path": data["path"],
-                    "fd": fd.number,
-                    "origin": "unlinked_open" if data["deleted"] else "open",
-                }
                 if fs == "overlay":
                     backing = backing_inode(module, fd)
                     if backing:
                         inode, more = backing
                         info.update(more)
                 candidates.append(
-                    (inode, info, f"FD {fd.number}, file VA {int(fd.file):#x}")
+                    (inode, mount, info, f"FD {fd.number}, file VA {int(fd.file):#x}")
                 )
             except kernel.READ_ERRORS as exc:
-                yield record.row(
-                    "file_recovery",
-                    "inode",
-                    None,
-                    "held file",
+                yield Artifact(
+                    record,
+                    mount,
                     f"{record.location}, FD {fd.number}",
-                    "unreadable",
+                    info,
+                    None,
                     kernel.failure_reason(exc),
+                    held_error=True,
                 )
-        for m, data in observed.mounts.get(address, ()):
-            key = (record.owner.uid, record.owner.cid, tree.scope, m.vfs)
+        for mount, data in observed.mounts.get(address, ()):
+            key = (record.owner.uid, record.owner.cid, tree.scope, mount.vfs)
             if key in walked:
                 continue
             walked.add(key)
             if data["fs_type"] == "overlay" and upper_layout:
                 try:
-                    real = overlay.upper_root(module, m.root, upper_layout)
+                    real = overlay.upper_root(module, mount.root, upper_layout)
                     if real:
                         base = real.mnt_root.path()
                         for relative, inode in mounts.walk_dentries(
@@ -179,28 +205,30 @@ def rows(module, index, catalog, observed, pod, opener):
                             candidates.append(
                                 (
                                     inode,
+                                    mount,
                                     {
                                         "path": path,
                                         "path_scope": "upper layer",
                                         "origin": "overlay_upper_dentry",
                                         "backing_path": base.rstrip("/") + relative,
                                     },
-                                    f"OverlayFS mount VA {m.address:#x}, upper dentry {int(real.mnt_root):#x}",
+                                    f"OverlayFS mount VA {mount.address:#x}, upper dentry {int(real.mnt_root):#x}",
                                 )
                             )
                 except kernel.READ_ERRORS:
                     pass
             if not recoverable_mount(data):
                 continue
-            for path, inode in mounts.walk(tree, m, data["path"], catalog.mask):
+            for path, inode in mounts.walk(tree, mount, data["path"], catalog.mask):
                 candidates.append(
                     (
                         inode,
+                        mount,
                         {"path": path, "origin": "remaining_dentry"},
-                        f"mount VA {m.address:#x}",
+                        f"mount VA {mount.address:#x}",
                     )
                 )
-        for inode, info, origin in candidates:
+        for inode, mount, info, location in candidates:
             try:
                 sb, address_ino = storage.file_identity(inode, catalog.mask)
                 key = (sb, address_ino)
@@ -211,39 +239,53 @@ def rows(module, index, catalog, observed, pod, opener):
                 result = dict(
                     exported[key],
                     **info,
-                    inode=int(inode.i_ino),
+                    inode=storage.optional_read(lambda: int(inode.i_ino))
+                    if report
+                    else int(inode.i_ino),
                     inode_va=address_ino,
                     superblock=sb,
                 )
-                if result["unverified_ranges"]:
-                    status, reason = (
-                        "partial",
-                        "Unverified resident bytes exported separately",
+                if report:
+                    result["filesystem"] = storage.optional_read(
+                        lambda: inode.i_sb.get_type()
                     )
-                elif result["missing"]:
-                    status = "partial" if result["recovered_bytes"] else "unreadable"
-                    reason = "Page-cache ranges unavailable"
-                else:
-                    status, reason = "observed", None
-                row = record.row(
-                    "file_recovery",
-                    "file",
-                    json.dumps(result, sort_keys=True),
-                    "inode.i_mapping page cache",
-                    f"{origin}, inode VA {address_ino:#x}",
-                    status,
-                    reason,
-                )
-                if "fd" not in info:
-                    row = row._replace(host_pid=renderers.NotApplicableValue())
-                yield row
+                yield Artifact(record, mount, location, info, result)
             except (*kernel.READ_ERRORS, OSError) as exc:
-                yield record.row(
-                    "file_recovery",
-                    "file_error",
-                    info.get("path"),
-                    "inode.i_mapping page cache",
-                    origin,
-                    "unreadable",
-                    kernel.failure_reason(exc),
+                yield Artifact(
+                    record, mount, location, info, None, kernel.failure_reason(exc)
                 )
+
+
+def rows(module, index, catalog, observed, pod, opener):
+    for artifact in scan(module, index, catalog, observed, pod, opener):
+        record, _, location, info, result, error, inode_error = artifact
+        if result is None:
+            yield record.row(
+                "file_recovery",
+                "inode" if inode_error else "file_error",
+                None if inode_error else info.get("path"),
+                "held file" if inode_error else "inode.i_mapping page cache",
+                location,
+                "unreadable",
+                error,
+            )
+            continue
+        if result["unverified_ranges"]:
+            status, reason = "partial", "Unverified resident bytes exported separately"
+        elif result["missing"]:
+            status = "partial" if result["recovered_bytes"] else "unreadable"
+            reason = "Page-cache ranges unavailable"
+        else:
+            status, reason = "observed", None
+        row = record.row(
+            "file_recovery",
+            "file",
+            json.dumps(result, sort_keys=True),
+            "inode.i_mapping page cache",
+            f"{location}, inode VA {result['inode_va']:#x}",
+            status,
+            reason,
+        )
+        if "fd" not in info:
+            row = row._replace(host_pid=renderers.NotApplicableValue())
+        yield row
