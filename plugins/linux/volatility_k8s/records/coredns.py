@@ -21,6 +21,13 @@ _PREFIXED_NAME = {15: 2, 18: 2, 21: 2, 33: 6, 36: 2}
 _MAX_MESSAGE = 65535
 _LABEL = re.compile(rb"[A-Za-z0-9_*-]+")
 _SERVICE_LABEL = b"\x03svc"
+# The match begins at the flags, two bytes after the DNS message ID. Restrict
+# the broader scan to named DNS components and still validate the full message.
+_SERVER_HEADER = (
+    rb"(?:[\x80\x81\x84\x85][\x00\x10\x20\x30\x80\x90\xa0\xb0]\x00\x01(?!\x00\x00).{6}"
+    rb"|[\x00\x01][\x00\x10\x20\x30]\x00\x01\x00{5}[\x00\x01])"
+    rb"[\x01-\x3f][A-Za-z0-9_]"
+)
 
 
 @dataclass(frozen=True)
@@ -50,6 +57,10 @@ class DNSMessage:
 def _positive_response(flags):
     # QR is set; opcode, truncation, reserved bit and RCODE are zero.
     return flags & 0xFA4F == 0x8000
+
+
+def _query_header(flags, qd, an, ns, ar):
+    return flags & ~0x0130 == 0 and qd == 1 and not (an or ns) and ar in (0, 1)
 
 
 def _name(data, pos, boundaries, end=None):
@@ -165,11 +176,51 @@ def parse_response(data):
         )
 
 
-def _candidate_offsets(prefix):
+def parse_query(data):
+    """Decode a resident standard address query, including an optional OPT RR."""
+    data = data[:_MAX_MESSAGE]
+    try:
+        ident, flags, qd, an, ns, ar = _HEADER.unpack_from(data)
+        if not _query_header(flags, qd, an, ns, ar):
+            return None
+        name, pos = _name(data, _HEADER.size, set())
+        typ, cls = _QUESTION.unpack_from(data, pos)
+        if name == "." or cls != 1 or typ not in (1, 28, 255):
+            return None
+        pos += _QUESTION.size
+        if ar:
+            if data[pos : pos + 1] != b"\x00":
+                return None
+            kind, _, ttl, length = _RR.unpack_from(data, pos + 1)
+            pos += _RR.size + 1
+            end = pos + length
+            if (
+                kind != 41
+                or ttl >> 16
+                or end > len(data)
+                or not _edns_options(data, pos, end)
+            ):
+                return None
+            pos = end
+        return DNSMessage(
+            ident,
+            (DNSQuestion(name, typ, cls),),
+            (),
+            pos,
+            hashlib.sha256(data[:pos]).hexdigest(),
+        )
+    except (struct.error, ValueError):
+        return None
+
+
+def _candidate_offsets(prefix, queries=False):
     # Locate the header before a question of the form service.namespace.svc.<domain>.
     for offset in range(len(prefix) - _HEADER.size - 3):
-        _, flags, qd, an, _, _ = _HEADER.unpack_from(prefix, offset)
-        if not _positive_response(flags) or qd != 1 or not an:
+        _, flags, qd, an, ns, ar = _HEADER.unpack_from(prefix, offset)
+        if not (
+            (_positive_response(flags) and qd == 1 and an)
+            or (queries and _query_header(flags, qd, an, ns, ar))
+        ):
             continue
         first = offset + _HEADER.size
         service_size = prefix[first]
@@ -180,14 +231,8 @@ def _candidate_offsets(prefix):
                 yield offset
 
 
-def scan(context, layer, sections):
-    """Yield the virtual address and decoded message for each resident copy."""
-    sections = sorted(sections)
-    if not sections:
-        return
-    starts = [start for start, _ in sections]
+def _service_locations(context, layer, sections, starts, queries):
     scanner = scanners.RegExScanner(_SERVICE_LABEL, re.IGNORECASE)
-    seen = set()
     for anchor in layer.scan(context, scanner, sections=sections):
         section_start, size = sections[bisect_right(starts, anchor) - 1]
         section_end = section_start + size
@@ -199,21 +244,51 @@ def scan(context, layer, sections):
             prefix = layer.read(before, anchor - before, pad=True)
         except exceptions.InvalidAddressException:
             continue
-        for offset in _candidate_offsets(prefix):
-            address = before + offset
-            if address in seen:
-                continue
-            try:
+        for offset in _candidate_offsets(prefix, queries):
+            yield before + offset, section_end
+
+
+def _server_locations(context, layer, sections, starts):
+    scanner = scanners.RegExScanner(_SERVER_HEADER, re.DOTALL)
+    for anchor in layer.scan(context, scanner, sections=sections):
+        position = bisect_right(starts, anchor) - 1
+        if position >= 0:
+            start, size = sections[position]
+            if anchor >= start + 2:
+                yield anchor - 2, start + size
+
+
+def scan(context, layer, sections, *, queries=False, server=False):
+    """Yield fully resident DNS messages at validated process addresses."""
+    sections = sorted(sections)
+    if not sections:
+        return
+    starts = [start for start, _ in sections]
+    locations = _service_locations(context, layer, sections, starts, queries)
+    if server:
+        locations = _server_locations(context, layer, sections, starts)
+    seen = set()
+    for address, section_end in locations:
+        if address in seen:
+            continue
+        seen.add(address)
+        try:
+            preview = layer.read(address, min(section_end - address, 512), pad=True)
+            message = parse_response(preview) or (
+                parse_query(preview) if queries else None
+            )
+            if message is None and len(preview) < section_end - address:
                 preview = layer.read(
                     address, min(section_end - address, _MAX_MESSAGE), pad=True
                 )
-                message = parse_response(preview)
-                if message is None:
-                    continue
-                # A padded preview can cross absent pages. Require the actual bytes.
-                if layer.read(address, message.length) != preview[: message.length]:
-                    continue
-            except exceptions.InvalidAddressException:
+                message = parse_response(preview) or (
+                    parse_query(preview) if queries else None
+                )
+            if message is None:
                 continue
-            seen.add(address)
-            yield address, message
+            # A padded preview can cross absent pages. Require the actual bytes.
+            if layer.read(address, message.length) != preview[: message.length]:
+                continue
+        except exceptions.InvalidAddressException:
+            continue
+        yield address, message

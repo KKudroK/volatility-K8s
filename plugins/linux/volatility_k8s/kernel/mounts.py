@@ -1,11 +1,12 @@
 """Mount visibility and cached dentries relative to a task's filesystem root."""
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from functools import lru_cache
 
 from volatility3.plugins.linux import mountinfo
 from volatility3.plugins.linux.volatility_k8s import kernel
+from volatility3.plugins.linux.volatility_k8s.kernel import vfs as cached_vfs
 
 
 @dataclass
@@ -66,6 +67,7 @@ def component(name):
 
 class Catalog:
     def __init__(self, context, module, index):
+        self.module = module
         self.mask = context.layers[module.layer_name].address_mask
         self.by_task, self.errors, found = {}, {}, {}
         self.host = None
@@ -158,6 +160,118 @@ class Catalog:
                 if path:
                     for name, inode in walk(self.host, m, path, self.mask, match):
                         yield inode.i_sb, inode, name
+
+    def file_at(self, task_address, path):
+        tree = self.by_task.get(task_address)
+        if tree and not tree.incomplete and path.startswith("/"):
+            try:
+                root = self.module.object("dentry", offset=tree.scope[2], absolute=True)
+                return file_at(tree, root, path, self.mask)
+            except kernel.READ_ERRORS:
+                return None
+
+
+def symlink_target(inode):
+    size = int(inode.i_size)
+    if not 0 < size < 4096:
+        return None
+    pointer = int(inode.i_link) if inode.has_member("i_link") else 0
+    if not pointer and size <= 1024 and int(inode.i_sb.s_magic) == 0x58465342:
+        pointer = xfs_inline_link(inode, size)
+    if pointer:
+        layer = inode._context.layers[inode.vol.layer_name]
+        raw = layer.read(pointer, size + 1)
+        raw = raw[:-1] if raw.endswith(b"\x00") else None
+    else:
+        raw = cached_vfs.read_inode(inode).complete_bytes()
+    if raw and b"\x00" not in raw:
+        return raw.decode()
+
+
+def xfs_inline_link(inode, size):
+    # Linux v6.18 fs/xfs/xfs_symlink.c, xfs_readlink(): a local symlink
+    # is stored in the XFS data fork, outside the VFS inode's page cache.
+    context = inode._context
+    name = inode.get_symbol_table_name() + "!xfs_inode"
+    try:
+        layout = context.symbol_space.get_type(name)
+        xfs = context.object(
+            name,
+            layer_name=inode.vol.layer_name,
+            offset=inode.vol.offset - layout.relative_child_offset("i_vnode"),
+        )
+        fork = xfs.i_df
+        if (
+            int(xfs.i_ino) == int(inode.i_ino)
+            and int(xfs.i_mount.m_super) == int(inode.i_sb)
+            and int(xfs.i_disk_size) == int(fork.if_bytes) == size
+            and int(fork.if_format) == 1  # XFS_DINODE_FMT_LOCAL
+        ):
+            return int(fork.if_data)
+    except (KeyError, *kernel.READ_ERRORS):
+        pass
+    return 0
+
+
+def file_at(tree, root, path, mask):
+    """Resolve a resident path through this task's dcache, mount stack and root."""
+    _, vfs, address = tree.scope
+    parents = [(vfs, address, root)]
+    pending = deque(path.split("/"))
+    links = 0
+    while pending:
+        part = pending.popleft()
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if len(parents) > 1:
+                parents.pop()
+            continue
+        vfs, parent, entry = parents[-1]
+        matches = []
+        for child in entry.get_subdirs():
+            try:
+                if (
+                    int(child.d_parent) & mask == parent
+                    and child.d_hash.pprev
+                    and child.d_name.name_as_str() == part
+                ):
+                    matches.append(child)
+            except kernel.READ_ERRORS:
+                continue
+        if len(matches) != 1:
+            return None
+        entry = matches[0]
+        address = entry.vol.offset & mask
+        seen = {vfs}
+        while covers := tree.children.get((vfs, address)):
+            if len(covers) != 1 or covers[0] in seen:
+                return None
+            vfs = covers[0]
+            seen.add(vfs)
+            mount = tree.mounts.get(vfs)
+            if not mount:
+                return None
+            entry, address = mount.root, mount.root_dentry
+        pointer = entry.d_inode
+        if not pointer or not pointer.is_readable():
+            return None
+        inode = pointer.dereference()
+        if int(inode.i_sb) & mask != tree.mounts[vfs].sb or not inode.is_valid():
+            return None
+        if inode.is_link:
+            links += 1
+            if links > 40 or not (target := symlink_target(inode)):
+                return None
+            if target.startswith("/"):
+                del parents[1:]
+            pending.extendleft(reversed(target.split("/")))
+        elif inode.is_dir:
+            parents.append((vfs, address, entry))
+        elif inode.is_reg and not pending:
+            return inode
+        else:
+            return None
 
 
 VIRTUAL_FS = frozenset(

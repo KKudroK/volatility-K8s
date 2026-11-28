@@ -112,10 +112,12 @@ class MetadataInputs:
     pod_list: bool = False
     volume_report: bool = False
     topology_report: bool = False
+    dns_report: bool = False
 
     @classmethod
     def for_items(cls, items):
         kinds = set()
+        dns_report = items == {"dns_service_discovery"}
         if items & {"volume_mapping", "storage_access", "file_recovery"}:
             kinds.update(("Pod", "PersistentVolume", "PersistentVolumeClaim"))
         if items in (
@@ -139,6 +141,8 @@ class MetadataInputs:
             kinds.add("Service")
         if "service_traffic_path" in items:
             kinds.add("EndpointSlice")
+        if dns_report:
+            kinds.update(("Pod", "EndpointSlice"))
         return cls(
             frozenset(kinds),
             "process_security_context" in items
@@ -147,6 +151,7 @@ class MetadataInputs:
             "workload_attribution" in items,
             items in ({"volume_mapping"}, {"storage_access"}, {"file_recovery"}),
             items == {"pod_network_topology"},
+            dns_report,
         )
 
     @property
@@ -1005,6 +1010,7 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
                 pod_uids,
                 inputs.kinds,
                 **({"sandbox_network": True} if inputs.topology_report else {}),
+                **({"pod_dns": True} if inputs.dns_report else {}),
             ):
                 loc = f"{comm} PID {r.pid}, process VA {pos:#x}"
                 if kind == "cri":
@@ -1047,7 +1053,9 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
             heap,
             result.names,
             inputs.pod_list,
-            inspect_pod=inputs.volume_report or "Event" in inputs.kinds,
+            inspect_pod=inputs.volume_report
+            or inputs.dns_report
+            or "Event" in inputs.kinds,
         ):
             location = f"kubelet PID {pid}, " + obj.pop("_location")
             accept_resource(obj, obj.pop("_source"), location, resources, seen)

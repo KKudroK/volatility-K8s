@@ -1,0 +1,689 @@
+"""Render standalone DNS and Service discovery from resident evidence."""
+
+import hashlib
+from collections import defaultdict
+from pathlib import PurePosixPath
+
+from volatility3.framework import interfaces
+from volatility3.framework.symbols import linux
+from volatility3.plugins.linux.volatility_k8s import kernel, output
+from volatility3.plugins.linux.volatility_k8s.analysis import (
+    communication,
+    dns,
+    network,
+    services,
+    volumes,
+    workloads,
+)
+from volatility3.plugins.linux.volatility_k8s.kernel import tasks, vfs
+from volatility3.plugins.linux.volatility_k8s.records import dns_config
+
+MISSING = "NOT RECOVERED"
+COMPONENTS = {
+    "coredns": "CoreDNS",
+    "kube-dns": "KubeDNS",
+    "node-cache": "NodeLocal DNSCache",
+    "node-local-dns": "NodeLocal DNSCache",
+}
+
+
+def field(label, value):
+    text = (
+        MISSING
+        if value is None or isinstance(value, interfaces.renderers.BaseAbsentValue)
+        else output.printable(value)
+    )
+    return f"{label:<19}: {text}"
+
+
+def listed(values):
+    return ", ".join(str(value) for value in values) if values else None
+
+
+def evidence(obj):
+    return f"{obj['_source']} at {obj['_location']}"
+
+
+def heading(title, lines):
+    yield ""
+    yield f"[{title}]"
+    yield from lines or [MISSING]
+
+
+def pod_name(pods, uid):
+    if uid in pods:
+        name, ns = pods[uid]
+        if name is not None:
+            return f"{name} ({ns or MISSING})"
+    return uid
+
+
+def owner_uid(record):
+    return record.owner.uid if record.owner.status == "workload" else None
+
+
+def format_endpoint(address, port):
+    if port is None:
+        return address
+    if ":" in address:
+        address = f"[{address}]"
+    return f"{address}:{port}"
+
+
+def component_process(context, record):
+    executable, configured = None, None
+    task = record.task
+    try:
+        executable = linux.LinuxUtilities.path_for_file(context, task, task.mm.exe_file)
+    except kernel.READ_ERRORS:
+        pass
+    try:
+        mm = task.mm
+        layer = task.add_process_layer()
+        if not layer:
+            return executable, None
+        raw, error = tasks.read_argv(
+            context.layers[layer], int(mm.arg_start), int(mm.arg_end)
+        )
+        if error or not raw.endswith(b"\x00"):
+            return executable, None
+        configured = dns_config.corefile_argument(raw[:-1].decode().split("\x00")[1:])
+    except (KeyError, *kernel.READ_ERRORS):
+        pass
+    return executable, configured
+
+
+def recover_components(context, index):
+    return {
+        address: (COMPONENTS[comm], *component_process(context, record))
+        for address, record in index.items()
+        if isinstance((comm := workloads.comm_row(record).text_value), str)
+        and comm in COMPONENTS
+    }
+
+
+def config_file(catalog, address, path):
+    inode = catalog.file_at(address, path)
+    if inode is not None:
+        try:
+            if 0 < int(inode.i_size) <= 256 * 1024:
+                data = vfs.read_inode(inode).complete_bytes()
+                if data is not None:
+                    return data, f"{path}, inode VA {inode.vol.offset:#x}"
+        except kernel.READ_ERRORS:
+            pass
+    return None, None
+
+
+def component_config(catalog, address, component, configured, task):
+    if configured in ("", "stdin"):
+        return (), None
+    if configured is not None and PurePosixPath(configured).is_absolute():
+        paths = (configured,)
+    else:
+        try:
+            fs = task.fs
+            cwd = linux.LinuxUtilities.do_get_path(
+                fs.get_root_dentry(), fs.get_root_mnt(), fs.pwd.dentry, fs.pwd.mnt
+            )
+        except kernel.READ_ERRORS:
+            cwd = None
+        if configured is not None:
+            paths = (
+                (cwd.rstrip("/") + "/" + configured,)
+                if cwd and cwd.startswith("/")
+                else ()
+            )
+        elif component == "NodeLocal DNSCache":
+            paths = ("/etc/Corefile",)
+        else:
+            paths = (
+                (cwd.rstrip("/") + "/Corefile",) if cwd and cwd.startswith("/") else ()
+            )
+    for path in paths:
+        raw, location = config_file(catalog, address, path)
+        if raw:
+            try:
+                blocks = dns_config.corefile(raw)
+            except ValueError:
+                continue
+            if blocks:
+                return blocks, f"{location}, SHA-256 {hashlib.sha256(raw).hexdigest()}"
+    return (), None
+
+
+def pod_declarations(objects):
+    declarations = []
+    for obj in objects:
+        if obj.get("_historical"):
+            continue
+        for key in ("spec", "_inspection_spec"):
+            spec = obj.get(key, {})
+            settings = {k: spec[k] for k in ("dnsPolicy", "dnsConfig") if k in spec}
+            if settings:
+                declarations.append((obj, settings))
+    return workloads.latest_matches(declarations)
+
+
+def resolver_lines(index, metadata, pods, catalog, selected):
+    by_uid = defaultdict(dict)
+    checked = {}
+    for addr, record in index.items():
+        uid = owner_uid(record)
+        if uid not in selected:
+            continue
+        tree = catalog.by_task.get(addr)
+        if tree is None:
+            continue
+        if tree.scope not in checked:
+            raw, loc = config_file(catalog, addr, "/etc/resolv.conf")
+            try:
+                config = dns_config.resolver(raw) if raw else None
+            except UnicodeError:
+                config = None
+            checked[tree.scope] = config, loc
+        config, loc = checked[tree.scope]
+        if config:
+            values = by_uid[uid].setdefault(loc, (config, set()))
+            values[1].add(record.owner.cid)
+
+    lines = []
+    for uid in sorted(selected):
+        declared = pod_declarations(metadata.observations.get(uid, ()))
+        lines.extend((field("Pod", pod_name(pods, uid)), field("Pod UID", uid)))
+        if not declared:
+            lines.append(field("DNS Policy", None))
+        seen = set()
+        for obj, spec in declared:
+            policy = spec.get("dnsPolicy")
+            values = (
+                field("DNS Policy", policy if policy in dns_config.POLICIES else None),
+                field("Declared DNSConfig", spec.get("dnsConfig")),
+                field("Pod Spec Source", evidence(obj)),
+            )
+            if values not in seen:
+                lines.extend(values)
+                seen.add(values)
+        if not by_uid[uid]:
+            lines.append(field("Resolver File", None))
+        for location, (config, cids) in sorted(by_uid[uid].items()):
+            namespace = pods[uid][1]
+            prefix = f"{namespace}.svc." if namespace else None
+            search_domains = (
+                [
+                    name[len(prefix) :]
+                    for name in config["searches"]
+                    if name.startswith(prefix)
+                ]
+                if prefix
+                else []
+            )
+            lines.extend(
+                (
+                    field("DNS Server", listed(config["nameservers"])),
+                    field("Search Domains", listed(config["searches"])),
+                    field("Service Search Domain", listed(search_domains)),
+                    field("Resolver Options", listed(config["options"])),
+                    field("Container IDs", listed(sorted(cids))),
+                    field("Resolver Source", location),
+                )
+            )
+        lines.append("")
+    return lines
+
+
+def dns_listener(sock):
+    protocol, state = sock.get("protocol"), sock.get("state")
+    return (
+        bool(sock.get("sock_address"))
+        and sock.get("local_port") == 53
+        and "sock_backlink" not in sock.get("issues", {})
+        and (
+            (
+                protocol == "UDP"
+                and state == "UNCONNECTED"
+                and not sock.get("remote_port")
+            )
+            or (protocol in ("TCP", "MPTCP") and state == "LISTEN")
+        )
+    )
+
+
+def component_lines(index, components, pods, inventory, metadata, candidates):
+    listeners = defaultdict(set)
+    for _, _, holder, sock in inventory.observations:
+        if dns_listener(sock) and sock.get("local_address") is not None:
+            listeners[holder["task_address"]].add(
+                f"{communication.endpoint(sock, 'local')}/{sock['protocol']}"
+            )
+
+    dns_targets = defaultdict(set)
+    for candidate in candidates:
+        ref, service = candidate["target_ref"], candidate["service"]
+        if (
+            ref
+            and ref.get("kind") == "Pod"
+            and service
+            and (
+                candidate["service_port"] == 53
+                and candidate["protocol"] in ("TCP", "UDP")
+            )
+        ):
+            dns_targets[service["uid"]].add(
+                (ref.get("uid"), ref.get("namespace") or service["namespace"])
+            )
+    declarations = []
+    for resource in metadata.services:
+        spec = resource.get("spec", {})
+        if any(
+            port.get("port") == 53 and (port.get("protocol") or "TCP") in ("TCP", "UDP")
+            for port in spec.get("ports", ())
+        ):
+            declarations.append((resource, spec.get("selector") or {}))
+
+    lines = []
+    for addr, (name, executable, _) in components.items():
+        record = index[addr]
+        uid = owner_uid(record)
+        ns = pods.get(uid, (None, None))[1]
+        served = set()
+        observations = workloads.latest_matches(
+            [
+                (obj, obj["metadata"].get("labels"))
+                for obj in metadata.observations.get(uid, ())
+                if not obj.get("_historical") and obj["metadata"].get("namespace") == ns
+            ]
+        )
+        for resource, selector in declarations:
+            service = resource["metadata"]
+            if uid and (
+                (uid, ns) in dns_targets[service["uid"]]
+                or (
+                    ns == service["namespace"]
+                    and selector
+                    and observations
+                    and all(
+                        labels and all(labels.get(k) == v for k, v in selector.items())
+                        for _, labels in observations
+                    )
+                )
+            ):
+                served.update(str(ip) for ip in services.addresses(resource))
+        lines.extend(
+            (
+                field("Component", name),
+                field("Pod", pod_name(pods, uid)),
+                field("Pod UID", uid),
+                field("Namespace", ns),
+                field("Process PID", record.pid),
+                field("Executable", executable),
+                field("DNS Listeners", listed(sorted(listeners[addr]))),
+                field("DNS Service", listed(sorted(served))),
+                "",
+            )
+        )
+    return lines
+
+
+def component_config_lines(catalog, index, components):
+    lines, zones = [], defaultdict(set)
+    for addr, (component, _, configured) in components.items():
+        blocks, loc = component_config(
+            catalog, addr, component, configured, index[addr].task
+        )
+        pid = index[addr].pid
+        lines.append(
+            field(
+                "Server Process",
+                f"{component} PID {pid}" if isinstance(pid, int) else component,
+            )
+        )
+        lines.append(field("Corefile Source", loc))
+        if configured:
+            lines.append(field("Corefile Argument", configured))
+        for block in blocks:
+            lines.extend(
+                (
+                    field("Server Zones", listed(block["zones"])),
+                    field("Domain", listed(block["domains"])),
+                    field(
+                        "Cache Enabled",
+                        str(block["cache"]).lower()
+                        if block["cache"] is not None
+                        else None,
+                    ),
+                )
+            )
+            for directive in block["directives"]:
+                lines.append(field("Directive", " ".join(directive)))
+            for name in block["domains"]:
+                zones[name].add(loc)
+        lines.append("")
+    return lines, zones
+
+
+def socket_links(metadata, inventory, pod):
+    ports = services.port_index(metadata)
+    links = defaultdict(set)
+    for _, _, owner, sock in inventory.observations:
+        uid = owner["pod_uid"]
+        if not uid or (pod is not None and uid != pod):
+            continue
+        if (
+            not sock.get("sock_address")
+            or not sock.get("state")
+            or sock["state"] == "CLOSE"
+            or "sock_backlink" in sock.get("issues", {})
+        ):
+            continue
+        target = network.remote_endpoint(sock)
+        if not target:
+            continue
+        protocol, address, port = target
+        service_ids = {
+            s["uid"]
+            for s in ports[address, port, "TCP" if protocol == "MPTCP" else protocol]
+        }
+        if len(service_ids) == 1:
+            sid = next(iter(service_ids))
+            links[sid].add(
+                (
+                    uid,
+                    owner["container_id"],
+                    owner["pid"],
+                    owner["fd"],
+                    communication.endpoint(sock, "local"),
+                    communication.endpoint(sock, "remote"),
+                    protocol,
+                    sock["state"],
+                )
+            )
+    return links
+
+
+def backend_index(metadata, candidates):
+    indexed = defaultdict(dict)
+    current = {obj["metadata"]["uid"]: obj for obj in metadata.services}
+    slices = {obj["metadata"]["uid"]: obj for obj in metadata.endpoint_slices}
+    for candidate in candidates:
+        ref = candidate["endpoint_slice"]
+        service, _ = services.service_owner(slices[ref["uid"]], current)
+        if not service:
+            continue
+        address = candidate["backend_address"]
+        port = candidate["backend_port"]
+        if candidate["service"] is None:
+            port = None
+        key = (
+            address,
+            port,
+            candidate["protocol"],
+            candidate["ready"],
+            candidate["service_port"],
+        )
+        indexed[service["metadata"]["uid"]].setdefault(key, set()).add(
+            f"{ref['name']} (UID {ref['uid']}), {ref['source']} at {ref['location']}"
+        )
+    return indexed
+
+
+def discovery_records(metadata, observations, backends):
+    values = defaultdict(set)
+    identities = defaultdict(set)
+    for svc in metadata.services:
+        meta = svc["metadata"]
+        identities[meta["name"], meta["namespace"]].add(meta["uid"])
+    headless = defaultdict(set)
+    for svc in metadata.services:
+        if svc.get("spec", {}).get("clusterIP") == "None":
+            meta = svc["metadata"]
+            name, ns, sid = meta["name"], meta["namespace"], meta["uid"]
+            if identities[name, ns] == {sid}:
+                for address, *_ in backends[sid]:
+                    headless[name, ns, address].add(sid)
+    for _, _, item in dns.response_values(observations, metadata.services):
+        if item["service"]:
+            values[item["service"]["uid"], item["name"]].add(
+                (item["type"], item["address"])
+            )
+            continue
+        if item["dns_suffix"]:
+            name, ns, *_ = item["name"].split(".")
+            candidates = headless[name, ns, item["address"]]
+            if len(candidates) == 1:
+                values[next(iter(candidates)), item["name"]].add(
+                    (item["type"], item["address"])
+                )
+    return values
+
+
+def service_sections(metadata, matched, zones, backends, sockets, pods, scoped):
+    discovery, relation, evidence_lines = [], [], set()
+    fqdn = defaultdict(set)
+    for sid, name in matched:
+        fqdn[sid].add(name)
+    for resource in metadata.services:
+        meta = resource["metadata"]
+        sid = meta["uid"]
+        observed = fqdn.get(sid, set())
+        if scoped and not observed and not sockets.get(sid):
+            continue
+        inferred = {f"{meta['name']}.{meta['namespace']}.svc.{zone}." for zone in zones}
+        names = observed | inferred
+        discovery.extend(
+            (
+                field("Service Name", meta["name"]),
+                field("Namespace", meta["namespace"]),
+                field("Service UID", sid),
+                field("FQDN", listed(sorted(observed))),
+                *(
+                    (
+                        field(
+                            "Configured FQDN Candidate",
+                            listed(sorted(inferred - observed)),
+                        ),
+                    )
+                    if inferred - observed
+                    else ()
+                ),
+                field(
+                    "ClusterIP",
+                    listed([str(ip) for ip in services.addresses(resource)])
+                    or resource.get("spec", {}).get("clusterIP"),
+                ),
+                field(
+                    "Service Port",
+                    listed(
+                        sorted(
+                            {
+                                f"{p['port']}/{p.get('protocol') or 'TCP'}"
+                                for p in resource.get("spec", {}).get("ports", ())
+                                if services.valid_port(p.get("port"))
+                            }
+                        )
+                    ),
+                ),
+                "",
+            )
+        )
+        evidence_lines.add(
+            field(
+                "Service Metadata",
+                f"{meta['namespace']}/{meta['name']} (UID {sid}), "
+                + evidence(resource),
+            )
+        )
+        children = {}
+        for key, origins in sorted(
+            backends[sid].items(), key=lambda item: str(item[0])
+        ):
+            address, port, protocol, ready, service_port = key
+            label = format_endpoint(address, port)
+            label += f"/{protocol}" if protocol and port else ""
+            detail = f", ready={str(ready).lower()}" if ready is not None else ""
+            detail += f", service port={service_port}" if service_port else ""
+            children[f"Backend Candidate: {label}{detail}"] = {}
+            for origin in origins:
+                evidence_lines.add(field("EndpointSlice", origin))
+        for uid, cid, pid, fd, local, remote, protocol, state in sorted(
+            sockets[sid], key=str
+        ):
+            children[
+                f"Service Socket: {pod_name(pods, uid)}, Pod UID {uid}, "
+                f"container {cid}, PID {pid} FD {fd}, {protocol} {local} → {remote} ({state})"
+            ] = {}
+        service_branch = {f"Service: {meta['name']} ({meta['namespace']})": children}
+        for name in sorted(names or {f"{meta['namespace']}/{meta['name']}"}):
+            answers = matched.get((sid, name))
+            if answers:
+                branches = {
+                    f"{kind} Record: {address}": service_branch
+                    for kind, address in sorted(answers)
+                }
+            elif name in inferred:
+                branches = {"Configured-zone FQDN candidate": service_branch}
+            else:
+                branches = service_branch
+            relation.extend((name, *volumes.mapping_lines(branches), ""))
+    return discovery, relation, sorted(evidence_lines)
+
+
+def wire_sections(observations, pods):
+    recovered, queries = defaultdict(set), defaultdict(set)
+    locations = defaultdict(set)
+    for record, mm, address, message in observations:
+        uid = owner_uid(record)
+        source = f"PID {record.pid}, VA {address:#x}"
+        if uid:
+            source += (
+                f", {pod_name(pods, uid)}, Pod UID {uid}, container {record.owner.cid}"
+            )
+        locations[message.sha256].add((mm, address, source))
+        keys = (
+            (a.name, dns.RECORD_TYPES[a.type], a.address, a.ttl)
+            for a in message.answers
+        )
+        for name, kind, answer, ttl in keys:
+            recovered[name, kind, answer].add(ttl)
+        if not message.answers:
+            q = message.questions[0]
+            queries[q.name, dns.RECORD_TYPES.get(q.type, "ANY")].add(message.id)
+    rows = [
+        (n, t, a, listed(sorted(ttls))) for (n, t, a), ttls in sorted(recovered.items())
+    ]
+    query_rows = [
+        (n, t, listed(sorted(ids))) for (n, t), ids in sorted(queries.items())
+    ]
+    wire = {}
+    for _, _, _, message in observations:
+        wire[message.sha256] = message
+    detail = []
+    for digest, message in wire.items():
+        if message.answers:
+            answers = listed(
+                f"{a.name} {dns.RECORD_TYPES[a.type]} {a.address} TTL {a.ttl}"
+                for a in message.answers
+            )
+            label = "DNS Response"
+        else:
+            q = message.questions[0]
+            answers = f"{q.name} {dns.RECORD_TYPES.get(q.type, 'ANY')}"
+            label = "DNS Query"
+        copies = len({(mm, ptr) for mm, ptr, _ in locations[digest]})
+        detail.append(
+            field(
+                label,
+                f"{answers}; ID {message.id}; wire {message.length} bytes; locations {copies}; SHA-256 {digest}",
+            )
+        )
+        detail.extend(
+            field("Process Memory", src) for _, _, src in sorted(locations[digest])
+        )
+    return rows, query_rows, detail
+
+
+def reports(context, module, index, files, catalog, metadata, pod):
+    pods = {
+        item.pod_uid: (
+            n.text_value if isinstance(n.text_value, str) else None,
+            ns.text_value if isinstance(ns.text_value, str) else None,
+        )
+        for _, item, (n, ns) in metadata.pod_identities(index)
+    }
+    if pod is not None and pod not in pods:
+        return
+    selected = {pod} if pod is not None else pods.keys()
+    scope = (
+        index
+        if pod is None
+        else {addr: rec for addr, rec in index.items() if owner_uid(rec) == pod}
+    )
+    inventory = network.collect_sockets(context, module, index, files)
+    components = recover_components(context, scope)
+    dns_servers = {
+        owner["task_address"]
+        for _, _, owner, sock in inventory.observations
+        if dns_listener(sock)
+    }
+    limitations = []
+    observations = list(
+        dns.memory_observations(
+            context,
+            scope,
+            dns_servers | components.keys(),
+            limitations=limitations,
+            report_servers=components.keys(),
+        )
+    )
+    resolver = resolver_lines(index, metadata, pods, catalog, selected)
+    config, zones = component_config_lines(catalog, index, components)
+    candidates = list(services.candidate_values(metadata))
+    lines = list(
+        heading(
+            "DNS COMPONENTS",
+            component_lines(index, components, pods, inventory, metadata, candidates),
+        )
+    )
+    lines += heading("DNS CONFIGURATION", config + resolver)
+    recovered, query_rows, wire = wire_sections(observations, pods)
+    lines += heading(
+        "RECOVERED DNS RECORDS",
+        list(output.text_table(("DNS NAME", "TYPE", "ANSWER", "TTL"), recovered))
+        if recovered
+        else [],
+    )
+    if query_rows:
+        lines.extend(("", "DNS QUERY ARTIFACTS"))
+        lines.extend(output.text_table(("DNS NAME", "TYPE", "MESSAGE ID"), query_rows))
+    backends = backend_index(metadata, candidates)
+    matched = discovery_records(metadata, observations, backends)
+    links = socket_links(metadata, inventory, pod)
+    discovery, relation, sources = service_sections(
+        metadata, matched, zones, backends, links, pods, pod is not None
+    )
+    lines += heading("SERVICE DISCOVERY", discovery)
+    lines += heading("DNS RESOLUTION RELATION", relation)
+    sources.extend(wire)
+    sources.extend(
+        field("Configured Domain", f"{zone}, {', '.join(sorted(paths))}")
+        for zone, paths in sorted(zones.items())
+    )
+    sources.extend(
+        field("DNS Scan", f"{row.location}, {row.reason}") for row in limitations
+    )
+    if wire:
+        sources.extend(
+            (
+                field("Cache Membership", None),
+                field("DNS Exchange Time", None),
+            )
+        )
+    if links:
+        sources.append(
+            field(
+                "Pod Mapping",
+                "Kernel task cgroup, FD table and Service socket endpoint",
+            )
+        )
+    lines += heading("MEMORY EVIDENCE", sources)
+    yield "\n".join(map(output.printable, lines)).strip()

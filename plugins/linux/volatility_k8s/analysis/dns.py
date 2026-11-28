@@ -13,7 +13,7 @@ ITEM = "dns_service_discovery"
 RECORD_TYPES = {1: "A", 28: "AAAA"}
 
 
-def response_rows(observations, resources):
+def response_values(observations, resources):
     service_index = defaultdict(dict)
     for resource in resources:
         service = services.identity(resource)
@@ -58,16 +58,21 @@ def response_rows(observations, resources):
                 "cluster_domain": None,
                 "service": service,
             }
-            yield record.row(
-                ITEM,
-                "response",
-                json.dumps(value, sort_keys=True),
-                "DNS wire response in process memory",
-                f"PID {record.pid}, process VA {address:#x}",
-            )
+            yield record, address, value
 
 
-def _scan_address_space(context, layer, mm):
+def response_rows(observations, resources):
+    for record, address, value in response_values(observations, resources):
+        yield record.row(
+            ITEM,
+            "response",
+            json.dumps(value, sort_keys=True),
+            "DNS wire response in process memory",
+            f"PID {record.pid}, process VA {address:#x}",
+        )
+
+
+def _scan_address_space(context, layer, mm, scan_options):
     sections = []
     issues = set()
     try:
@@ -84,14 +89,16 @@ def _scan_address_space(context, layer, mm):
     messages = []
     status = "partial" if sections else "unreadable"
     try:
-        messages.extend(coredns.scan(context, layer, sections))
+        messages.extend(coredns.scan(context, layer, sections, **scan_options))
     except kernel.READ_ERRORS as exc:
         issues.add(f"DNS memory scan stopped: {kernel.failure_reason(exc)}")
         status = "partial" if messages else "unreadable"
     return messages, issues, status
 
 
-def memory_observations(context, index, dns_servers, *, limitations=None):
+def memory_observations(
+    context, index, dns_servers, *, limitations=None, report_servers=None
+):
     by_mm = {}
     for task_address, record in index.items():
         if not isinstance(record.pid, int) or record.pid <= 0:
@@ -108,12 +115,21 @@ def memory_observations(context, index, dns_servers, *, limitations=None):
             address = int(mm)
             if not address:
                 continue
-            if address not in by_mm:
+            broad = report_servers is not None and task_address in report_servers
+            key = address, broad
+            if key not in by_mm:
                 layer = record.task.add_process_layer()
                 if not layer:
                     continue
-                by_mm[address] = _scan_address_space(context, context.layers[layer], mm)
-            messages, issues, status = by_mm[address]
+                options = (
+                    {"queries": True, "server": broad}
+                    if report_servers is not None
+                    else {}
+                )
+                by_mm[key] = _scan_address_space(
+                    context, context.layers[layer], mm, options
+                )
+            messages, issues, status = by_mm[key]
             if issues and limitations is not None:
                 limitations.append(
                     record.row(

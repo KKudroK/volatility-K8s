@@ -11,6 +11,7 @@ from volatility3.plugins.linux.volatility_k8s.analysis import (
     access,
     artifacts,
     communication,
+    dns_report,
     execution,
     inspection,
     isolation,
@@ -77,7 +78,7 @@ FEATURES = {
     ),
     "service_dns": (
         "dns_service_discovery",
-        "Match recovered DNS responses to Services",
+        "Inspect DNS components, Pod resolvers, resident records and Service discovery",
     ),
     "service_backends": (
         "service_traffic_path",
@@ -97,6 +98,7 @@ REPORT_TITLES = {
     "file_recovery": "Ephemeral Storage and Artifacts",
     "pod_network_topology": "Pod Network Topology",
     "socket_connections": "Pod Communication",
+    "dns_service_discovery": "DNS and Service Discovery",
 }
 
 
@@ -104,7 +106,7 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
     """Recover Kubernetes workload evidence. Combine feature flags or omit them for the full report."""
 
     _required_framework_version = (2, 13, 0)
-    _version = (0, 15, 0)
+    _version = (0, 16, 0)
 
     @classmethod
     def get_requirements(cls):
@@ -220,6 +222,17 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
         if single == network.SOCKETS:
             yield from communication.reports(
                 self.context, kernel, index, files, metadata, self.config.get("pod")
+            )
+            return
+        if single == "dns_service_discovery":
+            yield from dns_report.reports(
+                self.context,
+                kernel,
+                index,
+                files,
+                catalog,
+                metadata,
+                self.config.get("pod"),
             )
             return
         if items & network.ITEMS:

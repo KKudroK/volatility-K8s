@@ -176,6 +176,10 @@ def parse(kind, data, version=None):
                 )
             ports.append(port)
         obj["spec"] = {**strings(spec, {"clusterIP": 3}), "ports": ports}
+        if 2 in spec:
+            obj["spec"].update(
+                pod_proto.project(spec, {2: ("selector", "stringMap")}, fields)
+            )
         if 18 in spec:
             obj["spec"]["clusterIPs"] = [ip.decode() for ip in spec[18]]
     return obj
@@ -786,7 +790,15 @@ def resident_document(layer, pos, lo, end):
 
 
 def memory_records(
-    context, layer, sections, comm, uids, kinds=KINDS, *, sandbox_network=False
+    context,
+    layer,
+    sections,
+    comm,
+    uids,
+    kinds=KINDS,
+    *,
+    sandbox_network=False,
+    pod_dns=False,
 ):
     from volatility3.plugins.linux.volatility_k8s.records import sandbox
 
@@ -799,7 +811,9 @@ def memory_records(
     if sandbox_network and comm in ("containerd", "crio"):
         marks.update(dict.fromkeys(sandbox.STATUS_MARKERS, "sandbox_status"))
     describe = comm != "containerd" and (
-        "Event" in kinds or bool(STORAGE_SCHEMAS.keys() & kinds)
+        "Event" in kinds
+        or bool(STORAGE_SCHEMAS.keys() & kinds)
+        or (pod_dns and "Pod" in kinds)
     )
     if not marks:
         return
