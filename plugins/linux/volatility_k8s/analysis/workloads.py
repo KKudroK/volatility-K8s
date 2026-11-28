@@ -142,7 +142,7 @@ class MetadataInputs:
             and items != {"process_security_context"},
             "pod_details" in items,
             "workload_attribution" in items,
-            items in ({"volume_mapping"}, {"storage_access"}),
+            items in ({"volume_mapping"}, {"storage_access"}, {"file_recovery"}),
         )
 
     @property
