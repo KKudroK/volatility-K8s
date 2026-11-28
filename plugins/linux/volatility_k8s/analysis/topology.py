@@ -108,14 +108,21 @@ def host_links(topology, devices, ns, device):
     return peer, list(bridges.values())
 
 
-def pod_addresses(uid, metadata, runtime_ips, namespaces, topology):
+def pod_addresses(
+    uid, metadata, runtime_ips, namespaces, topology, *, active_only=False
+):
     observed = [
         obj
         for obj in metadata.observations.get(uid, ())
         if not obj.get("_historical") and obj.get("status")
     ]
+    latest = workloads.latest_matches([(o, None) for o in observed])
+    if active_only and any(
+        obj["status"].get("phase") in ("Succeeded", "Failed") for obj, _ in latest
+    ):
+        latest = ()
     pod_ips = []
-    for obj, _ in workloads.latest_matches([(o, None) for o in observed]):
+    for obj, _ in latest:
         status = obj["status"]
         pod_ips.extend(
             sandbox.addresses(
