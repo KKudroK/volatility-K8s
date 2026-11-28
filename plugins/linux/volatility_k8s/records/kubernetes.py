@@ -170,18 +170,41 @@ def parse(kind, data, version=None):
         for p in children(spec, 1):
             t = sub(p, 4)
             port = {**strings(p, {"name": 1, "protocol": 2}), "port": one(p, 3, None)}
+            if 5 in p:
+                port["nodePort"] = one(p, 5)
             if t:
                 port["targetPort"] = (
                     one(t, 3).decode() if one(t, 1, 0) == 1 else one(t, 2, 0)
                 )
             ports.append(port)
-        obj["spec"] = {**strings(spec, {"clusterIP": 3}), "ports": ports}
+        obj["spec"] = {
+            **strings(
+                spec,
+                {
+                    "clusterIP": 3,
+                    "type": 4,
+                    "loadBalancerIP": 8,
+                    "externalName": 10,
+                    "externalTrafficPolicy": 11,
+                },
+            ),
+            "ports": ports,
+        }
         if 2 in spec:
             obj["spec"].update(
                 pod_proto.project(spec, {2: ("selector", "stringMap")}, fields)
             )
         if 18 in spec:
             obj["spec"]["clusterIPs"] = [ip.decode() for ip in spec[18]]
+        if 5 in spec:
+            obj["spec"]["externalIPs"] = [ip.decode() for ip in spec[5]]
+        status = sub(root, 3)
+        ingress = [
+            strings(i, {"ip": 1, "hostname": 2, "ipMode": 3})
+            for i in children(sub(status, 1), 1)
+        ]
+        if ingress:
+            obj["status"] = {"loadBalancer": {"ingress": ingress}}
     return obj
 
 

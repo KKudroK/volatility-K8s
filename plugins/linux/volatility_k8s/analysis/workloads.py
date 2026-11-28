@@ -141,6 +141,8 @@ class MetadataInputs:
             kinds.add("Service")
         if "service_traffic_path" in items:
             kinds.add("EndpointSlice")
+        if items == {"service_traffic_path"}:
+            kinds.add("Pod")
         if dns_report:
             kinds.update(("Pod", "EndpointSlice"))
         return cls(
@@ -150,7 +152,7 @@ class MetadataInputs:
             "pod_details" in items,
             "workload_attribution" in items,
             items in ({"volume_mapping"}, {"storage_access"}, {"file_recovery"}),
-            items == {"pod_network_topology"},
+            items in ({"pod_network_topology"}, {"service_traffic_path"}),
             dns_report,
         )
 

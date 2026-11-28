@@ -224,6 +224,15 @@ def has_destination_translation(entry):
     )
 
 
+def has_source_translation(entry):
+    return (
+        tuple_key(entry, "reply") is not None
+        and isinstance(entry.get("status"), int)
+        and bool(entry["status"] & conntrack.IPS_SRC_NAT)
+        and entry["reply"][2:] != entry["original"][:2]
+    )
+
+
 def unexplained_reply_destination(entry):
     return (
         not entry["status"] & conntrack.IPS_SRC_NAT
@@ -231,7 +240,7 @@ def unexplained_reply_destination(entry):
     )
 
 
-def scoped_conntrack(entries, socket_ns, local, host, links):
+def scoped_conntrack(entries, socket_ns, local, host, links, *, allow_snat=False):
     if socket_ns is None:
         return None, SOCKET_NAMESPACE_UNAVAILABLE
     device = links.get((socket_ns, local))
@@ -249,7 +258,14 @@ def scoped_conntrack(entries, socket_ns, local, host, links):
     ns = entry.get("netns_address")
     if ns is None or entry.get("zone") != 0:
         return None, "Conntrack namespace or default zone not confirmed"
-    if not has_destination_translation(entry):
+    if not (
+        has_destination_translation(entry)
+        or (
+            allow_snat
+            and has_source_translation(entry)
+            and entry["reply"][:2] == entry["original"][2:]
+        )
+    ):
         return None, "No observed conntrack destination translation"
     scope_evidence = {"socket_netns_address": socket_ns}
     if ns != socket_ns:
@@ -312,7 +328,16 @@ def translation_row(entry, protocol, reason, limitation):
     )
 
 
-def traffic_rows(metadata, inventory, topology, records, limitation=None, *, assigned):
+def traffic_rows(
+    metadata,
+    inventory,
+    topology,
+    records,
+    limitation=None,
+    *,
+    assigned,
+    exposure_index=None,
+):
     candidates = list(candidate_values(metadata))
     for candidate in candidates:
         yield candidate_row(candidate)
@@ -341,7 +366,7 @@ def traffic_rows(metadata, inventory, topology, records, limitation=None, *, ass
     }
     host = topology.host_netns
     links = host_links(topology, assigned)
-    ports = port_index(metadata)
+    ports = port_index(metadata) if exposure_index is None else exposure_index
     assessed_services = set()
     ambiguous_translations = {}
     unresolved_sources = {}
@@ -356,7 +381,14 @@ def traffic_rows(metadata, inventory, topology, records, limitation=None, *, ass
         socket_ns = socket.get("netns_address")
         if socket_ns is None and entries:
             unresolved_sources[key] = entries
-        entry, evidence = scoped_conntrack(entries, socket_ns, local, host, links)
+        entry, evidence = scoped_conntrack(
+            entries,
+            socket_ns,
+            local,
+            host,
+            links,
+            allow_snat=exposure_index is not None,
+        )
         if entry is None and not matching:
             if socket_ns is not None or not any(
                 (candidate.get("status") or 0) & conntrack.IPS_DST_NAT

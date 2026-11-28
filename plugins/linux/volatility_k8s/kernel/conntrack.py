@@ -18,15 +18,20 @@ IPS_DST_NAT = 1 << 5
 
 
 def _symbol_addresses(context, module, layer):
+    return symbol_addresses(context, module, layer, "nf_conntrack", _SYMBOLS)
+
+
+def symbol_addresses(context, module, layer, owner, symbols):
     # As in rrudrok network.rs find_module_symbols, use vmlinux first and
     # resolve missing names from the live module's kallsyms.
     mask = layer.address_mask
     addresses = {
         name: module.get_absolute_symbol_address(name) & mask
-        for name in _SYMBOLS
+        for name in symbols
         if module.has_symbol(name)
     }
-    if addresses.keys() == _SYMBOLS.keys():
+    requested = set(symbols)
+    if addresses.keys() == requested:
         return addresses
 
     loaded = next(
@@ -35,12 +40,12 @@ def _symbol_addresses(context, module, layer):
             for entry in islice(
                 modules.Modules.list_modules(context, module.name), 2048
             )
-            if utility.array_to_string(entry.name) == "nf_conntrack"
+            if utility.array_to_string(entry.name) == owner
         ),
         None,
     )
     if loaded is None:
-        raise ValueError("missing nf_conntrack globals in vmlinux and loaded modules")
+        raise ValueError(f"missing {owner} globals in vmlinux and loaded modules")
 
     symtab, strtab, count = (
         loaded.section_symtab,
@@ -48,15 +53,15 @@ def _symbol_addresses(context, module, layer):
         loaded.num_symtab,
     )
     if not symtab or not strtab or count is None or not 0 < count <= 200_000:
-        raise ValueError("invalid nf_conntrack module kallsyms")
+        raise ValueError(f"invalid {owner} module kallsyms")
     # The pointer's ISF subtype supplies native ELF layout and byte order.
     sym_type = module.get_type(symtab.vol.subtype.vol.type_name)
     if not _in_range(int(symtab), count * sym_type.size, mask):
-        raise ValueError("nf_conntrack module symbol table exceeds the address space")
+        raise ValueError(f"{owner} module symbol table exceeds the address space")
     table = module.object(
         "array", offset=int(symtab), absolute=True, subtype=sym_type, count=count
     )
-    names = {name.encode(): name for name in _SYMBOLS.keys() - addresses.keys()}
+    names = {name.encode(): name for name in requested - addresses.keys()}
     name_bytes = max(map(len, names)) + 1
     for entry in table:
         try:
@@ -78,9 +83,9 @@ def _symbol_addresses(context, module, layer):
                 raise ValueError(f"conflicting addresses for {name}")
             addresses[name] = addr
 
-    if missing := _SYMBOLS.keys() - addresses.keys():
+    if missing := requested - addresses.keys():
         raise ValueError(
-            f"missing nf_conntrack module symbols: {', '.join(sorted(missing))}"
+            f"missing {owner} module symbols: {', '.join(sorted(missing))}"
         )
     return addresses
 
