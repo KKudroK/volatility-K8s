@@ -79,7 +79,7 @@ class Report:
             self.lines.append(prefix + MISSING)
             return
         if len(alternatives) > 1:
-            self.lines.append(prefix + "CONFLICTING EVIDENCE")
+            self.lines.append(prefix + "CONFLICTING VALUES")
             prefix = " " * (indent + 2)
         for value in alternatives:
             self.lines.append(prefix + value.replace("\n", "\n" + " " * (indent + 2)))
@@ -351,7 +351,7 @@ def describe(metadata, records, inventory, identity, objects):
     for label, row in (("Name", name), ("Namespace", namespace), ("UID", inventory)):
         value = uid if label == "UID" else row.text_value
         if not isinstance(value, str) and row.status == "ambiguous":
-            value = "CONFLICTING EVIDENCE"
+            value = "CONFLICTING VALUES"
         report.show(
             label,
             [(value, row.source + ", " + str(row.location))]
@@ -484,7 +484,7 @@ def describe(metadata, records, inventory, identity, objects):
     mapping_field(report, "Node-Selectors", fields(specs, "nodeSelector"))
     report.show("Tolerations", fields(specs, "tolerations"), formatter=tolerations)
     events(report, metadata.events, uid, namespace.text_value, name.text_value)
-    report.heading("Status Evidence")
+    report.heading("Status Details")
     labels = {
         "observed_resource_version": "Observed Revision",
         "ready_at_revision": "Recorded Ready",
@@ -501,7 +501,7 @@ def describe(metadata, records, inventory, identity, objects):
         values = []
         if row.status == "observed" or row.status == "ambiguous":
             value = (
-                "CONFLICTING EVIDENCE" if row.status == "ambiguous" else row.text_value
+                "CONFLICTING VALUES" if row.status == "ambiguous" else row.text_value
             )
             ref = observations_by_location.get(
                 (row.source, row.location), row.source + ", " + str(row.location)

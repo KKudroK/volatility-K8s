@@ -48,6 +48,73 @@ class EvidenceRow(NamedTuple):
     reason: TextValue = renderers.NotApplicableValue()
 
 
+# Only these plugin-generated payloads contain analysis metadata. Recovered
+# strings, paths and commands may themselves contain words such as "source".
+STRUCTURED_FIELDS = {
+    "workload_attribution": {"pod"},
+    "volume_mapping": {"mount"},
+    "storage_access": {"file"},
+    "file_recovery": {"file"},
+    "pod_network_topology": {"sandbox", "namespace", "interface"},
+    "socket_connections": {"socket"},
+    "dns_service_discovery": {"response"},
+    "service_traffic_path": {"backend", "backend_candidate", "conntrack_translation"},
+}
+PROVENANCE_KEYS = frozenset(
+    {
+        "basis",
+        "evidence",
+        "issues",
+        "location",
+        "observed_locations",
+        "origin",
+        "scope_evidence",
+        "source",
+        "root_dentry",
+        "superblock",
+        "conntrack_address",
+        "conntrack_netns_address",
+        "device_address",
+        "file_address",
+        "netns_address",
+        "peer_device_address",
+        "peer_netns_address",
+        "peer_sock_address",
+        "sock_address",
+        "socket_address",
+        "task_address",
+    }
+)
+
+
+def public_payload(value):
+    if isinstance(value, dict):
+        return {
+            key: public_payload(item)
+            for key, item in value.items()
+            if key not in PROVENANCE_KEYS and not key.endswith(("_source", "_va"))
+        }
+    if isinstance(value, list):
+        return [public_payload(item) for item in value]
+    return value
+
+
+def public_text(row):
+    value = row.text_value
+    if isinstance(value, str) and row.field in STRUCTURED_FIELDS.get(row.item, ()):
+        original = json.loads(value)
+        payload = public_payload(original)
+        if row.item == "dns_service_discovery":
+            payload.pop("sha256", None)
+        if (
+            row.item == "workload_attribution"
+            and original.get("evidence") == "historical_metadata_only"
+        ):
+            payload["historical_only"] = True
+        return json.dumps(payload, sort_keys=True)
+    return value
+
+
 def pod_grid(rows) -> renderers.TreeGrid:
     return renderers.TreeGrid(
         [
@@ -73,10 +140,23 @@ def tree_grid(rows, pod=None) -> renderers.TreeGrid:
             ("Field", str),
             ("IntegerValue", int),
             ("TextValue", str),
-            ("Source", str),
-            ("Location", str),
             ("Status", str),
-            ("Reason", str),
         ],
-        ((0, row) for row in rows if pod is None or row.pod_uid == pod),
+        (
+            (
+                0,
+                (
+                    row.pod_uid,
+                    row.container_id,
+                    row.host_pid,
+                    row.item,
+                    row.field,
+                    row.integer_value,
+                    public_text(row),
+                    row.status,
+                ),
+            )
+            for row in rows
+            if row.field != "file_address" and (pod is None or row.pod_uid == pod)
+        ),
     )

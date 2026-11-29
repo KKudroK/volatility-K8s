@@ -49,7 +49,7 @@ def joined(items):
 
 def unanimous(items):
     items = sorted({item for item in items if isinstance(item, str) and item})
-    return joined(items) + (" (conflicting evidence)" if len(items) > 1 else "")
+    return joined(items) + (" (conflicting values)" if len(items) > 1 else "")
 
 
 def field(label, data):
@@ -57,13 +57,7 @@ def field(label, data):
 
 
 def ns_label(topology, address):
-    details = topology.namespaces.get(address, {})
-    inum = details.get("netns_inum")
-    if inum is not None:
-        return str(inum)
-    if address is not None:
-        return f"VA {address:#x} (inode not recovered)"
-    return MISSING
+    return value(topology.namespaces.get(address, {}).get("netns_inum"))
 
 
 def device_name(device):
@@ -181,13 +175,11 @@ def sandbox_lines(
 ):
     declaration = network.declared_host_network(uid, metadata)
     if not sandboxes:
-        ips, source = pod_addresses(uid, metadata, (), task_namespaces, topology)
+        ips, _ = pod_addresses(uid, metadata, (), task_namespaces, topology)
         yield field("Runtime", MISSING)
         yield field("Sandbox ID", MISSING)
         yield field("Sandbox State", MISSING)
         yield field("Pod IP", joined(ips))
-        if ips:
-            yield field("Pod IP Source", source)
         yield field(
             "Network NS (tasks)",
             joined([ns_label(topology, ns) for ns in sorted(task_namespaces)]),
@@ -206,7 +198,7 @@ def sandbox_lines(
         if "CRI-O" in entry[0]:
             runtime.append("CRI-O")
         runtime_ips = tuple(sorted({ip for f in facts for ip in f.get("ips", ())}))
-        ips, source = pod_addresses(uid, metadata, runtime_ips, namespaces, topology)
+        ips, _ = pod_addresses(uid, metadata, runtime_ips, namespaces, topology)
         assigned = {
             ip
             for ns in known
@@ -237,8 +229,6 @@ def sandbox_lines(
         yield field("Sandbox ID", sid)
         yield field("Sandbox State", unanimous([f.get("state") for f in facts]))
         yield field("Pod IP", joined(ips))
-        if ips:
-            yield field("Pod IP Source", source)
         yield field("Runtime IPs", joined(runtime_ips))
         if runtime_ips:
             yield field(
@@ -376,18 +366,24 @@ def route_lines(topology, route_data, devices):
         else:
             yield "No routes recovered" if errors else "No routes observed"
         if errors:
-            yield "Incomplete routing evidence: " + ", ".join(errors)
+            yield field("Routing Status", "PARTIAL" if rows else "UNAVAILABLE")
         yield ""
 
 
 def graph(topology, name, ips, sandboxes, tasks, namespaces, links):
     root = {}
+    unknown_namespaces = {
+        ns: f"{MISSING} #{number}"
+        for number, ns in enumerate(sorted(namespaces), 1)
+        if ns_label(topology, ns) == MISSING
+    }
     peers = {
         (ns, dev["device_address"]): (peer, bridges) for ns, dev, peer, bridges in links
     }
 
     def branch(parent, ns):
-        parent = parent.setdefault("Network Namespace: " + ns_label(topology, ns), {})
+        label = unknown_namespaces.get(ns) or ns_label(topology, ns)
+        parent = parent.setdefault("Network Namespace: " + label, {})
         if topology.host_netns is not None and ns == topology.host_netns:
             parent["Host Network (shared)"] = {}
         for dev in topology.namespaces.get(ns, {}).get("interfaces", ()):
@@ -553,8 +549,9 @@ def reports(context, module, index, metadata, pod):
             lines.extend(
                 (
                     "",
-                    "Incomplete topology evidence: "
-                    + ", ".join(sorted(topology.issues)),
+                    field(
+                        "Topology Status", "PARTIAL" if namespaces else "UNAVAILABLE"
+                    ),
                 )
             )
         yield "\n".join(lines).rstrip()

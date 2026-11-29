@@ -504,11 +504,11 @@ def service_details(resources, modes, rules):
         ]
         observed = sorted({rule.mode for rule in matches})
         mode = configured or (
-            f"{observed[0]} (kernel artifact observed)" if len(observed) == 1 else None
+            f"{observed[0]} (observed)" if len(observed) == 1 else None
         )
         lines.append(field("Proxy Mode", mode))
-        for rule in matches:
-            lines.append(field("Service Rules", rule.detail))
+        for rule in dict.fromkeys(rule.detail for rule in matches):
+            lines.append(field("Service Rules", rule))
         lines.append("")
     return lines
 
@@ -575,7 +575,7 @@ def flow_details(flows, pods):
             path.append(
                 field(
                     "Source Process",
-                    f"PID {display(flow['source_pid'])}, FD {flow['fd']}, sock VA {flow['socket_address']:#x}",
+                    f"PID {display(flow['source_pid'])}, FD {flow['fd']}",
                 )
             )
             path.append(field("Source Container ID", flow["source_cid"]))
@@ -651,7 +651,6 @@ def flow_details(flows, pods):
             tuples.extend(
                 (
                     field("Protocol", flow["protocol"]),
-                    field("nf_conn VA", f"{flow['conntrack_address']:#x}"),
                     field("Network NS", flow.get("conntrack_netns_inum")),
                     field("Zone", flow.get("zone")),
                     "Original:",

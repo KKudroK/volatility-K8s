@@ -2,12 +2,20 @@
 
 import hashlib
 import json
+from itertools import count
 from typing import NamedTuple, Optional
 
 from volatility3.framework import renderers
 from volatility3.plugins.linux.volatility_k8s import kernel
 from volatility3.plugins.linux.volatility_k8s.analysis import storage
 from volatility3.plugins.linux.volatility_k8s.kernel import mounts, overlay, vfs
+
+
+OVERLAY_LAYERS = {
+    "overlay_upper_dentry": "OverlayFS Upper Layer",
+    "overlay_upper": "OverlayFS Upper Layer",
+    "overlay_backing": "OverlayFS Lower Layer",
+}
 
 
 def backing_inode(module, fd):
@@ -140,6 +148,7 @@ class Artifact(NamedTuple):
 
 def scan(module, index, catalog, observed, pod, opener, *, report=False):
     exported = {}
+    artifact_ids = count(1)
     walked = set()
     upper_layout = overlay.layout(module)
     # A remaining dentry establishes visibility to a container, not an FD or a PID.
@@ -154,13 +163,13 @@ def scan(module, index, catalog, observed, pod, opener, *, report=False):
             info = {
                 "path": data["path"],
                 "fd": fd.number,
+                "deleted": data["deleted"],
                 "origin": "unlinked_open" if data["deleted"] else "open",
             }
             if report:
                 visible = data["visible_path"]
                 if visible:
                     info["path"] = visible
-                info["deleted"] = data["deleted"]
                 info["path_scope"] = "container" if visible else "FD path"
             try:
                 fs = fd.inode.i_sb.get_type()
@@ -234,7 +243,7 @@ def scan(module, index, catalog, observed, pod, opener, *, report=False):
                 key = (sb, address_ino)
                 if key not in exported:
                     exported[key] = export(
-                        vfs.read_inode(inode), f"inode-{sb:x}-{address_ino:x}", opener
+                        vfs.read_inode(inode), f"artifact-{next(artifact_ids)}", opener
                     )
                 result = dict(
                     exported[key],
@@ -245,10 +254,6 @@ def scan(module, index, catalog, observed, pod, opener, *, report=False):
                     inode_va=address_ino,
                     superblock=sb,
                 )
-                if report:
-                    result["filesystem"] = storage.optional_read(
-                        lambda: inode.i_sb.get_type()
-                    )
                 yield Artifact(record, mount, location, info, result)
             except (*kernel.READ_ERRORS, OSError) as exc:
                 yield Artifact(
@@ -277,6 +282,8 @@ def rows(module, index, catalog, observed, pod, opener):
             reason = "Page-cache ranges unavailable"
         else:
             status, reason = "observed", None
+        if layer := OVERLAY_LAYERS.get(info["origin"]):
+            result["storage_layer"] = layer
         row = record.row(
             "file_recovery",
             "file",
