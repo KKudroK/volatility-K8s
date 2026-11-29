@@ -176,18 +176,15 @@ def proxy_modes(context, index, catalog, net):
             if error or not raw.endswith(b"\0"):
                 continue
             config, mode = proxy_arguments(raw[:-1].decode().split("\0")[1:])
-            location = f"kube-proxy PID {output.cell(record.pid)}, argv VA {start:#x}"
             if config:
                 mode = None
                 # --config takes precedence over --proxy-mode.
                 if config.startswith("/"):
-                    contents, source = dns_report.config_file(catalog, address, config)
+                    contents, _ = dns_report.config_file(catalog, address, config)
                     if contents:
                         mode = proxy_config(contents)
-                        if mode:
-                            location = f"{location}, {source}"
             if mode:
-                yield mode, location
+                yield mode
         except (KeyError, TypeError, *kernel.READ_ERRORS):
             continue
 
@@ -334,8 +331,6 @@ def flow_values(
             "frontend": frontend,
             "nat": changes,
             "candidate_match": corroborated,
-            "source": row.location,
-            "reason": row.reason if isinstance(row.reason, str) else None,
         }
 
 
@@ -400,7 +395,6 @@ def direct_pairs(inventory, ports, observed, pod):
             "remote": socket_endpoint(sock, "remote"),
             "protocol": sock.get("protocol"),
             "state": sock.get("state"),
-            "source": f"reciprocal socket tuples, sock VA {address:#x} and {peer:#x}",
             "source_holders": inventory.holders["sock", address],
             "backend_holders": inventory.holders["sock", peer],
             "nat": {},
@@ -449,9 +443,8 @@ def service_rules(resources, ports, rules):
     return matched
 
 
-def service_details(resources, proxy, rules):
+def service_details(resources, modes, rules):
     lines = []
-    modes = {mode for mode, _ in proxy}
     configured = f"{next(iter(modes))} (configured)" if len(modes) == 1 else None
     for resource in resources:
         meta, spec = resource["metadata"], resource.get("spec", {})
@@ -557,7 +550,7 @@ def backend_endpoint(flow):
 
 
 def flow_details(flows, pods):
-    path, tree, tuples, relation, evidence = [], [], [], set(), set()
+    path, tree, tuples, relation = [], [], [], set()
     for flow in flows:
         kind = flow["kind"]
         source = pod_label(pods, flow["source_uid"])
@@ -632,8 +625,6 @@ def flow_details(flows, pods):
                     "yes" if flow["candidate_match"] else "not observed",
                 )
             )
-        if flow.get("reason"):
-            path.append(field("Evidence", flow["reason"]))
         path.append("")
 
         target = {f"{display(backend)} ({display(chosen)})": {}} if chosen else {}
@@ -687,12 +678,6 @@ def flow_details(flows, pods):
                 kind,
             )
         )
-        if flow.get("source"):
-            evidence.add(
-                field(
-                    "NAT Mapping" if flow["nat"] else "Socket Evidence", flow["source"]
-                )
-            )
     return (
         path,
         tree,
@@ -701,7 +686,6 @@ def flow_details(flows, pods):
             ("SOURCE POD", "SERVICE", "BACKEND POD", "PROTOCOL", "STATE", "PATH"),
             sorted(relation),
         ),
-        sorted(evidence),
     )
 
 
@@ -779,68 +763,10 @@ def reports(context, module, index, files, catalog, metadata, pod):
         or slice_owners.get(c["endpoint_slice"]["uid"]) in selected_services
         or c in scoped_candidates
     ]
-    proxy = list(proxy_modes(context, index, catalog, net))
-    rules, issues = dataplane.collect(context, module, net.host_netns, ports)
+    modes = set(proxy_modes(context, index, catalog, net))
+    rules, _ = dataplane.collect(context, module, net.host_netns, ports)
     matched_rules = service_rules(metadata.services, ports, rules)
-    paths, graph, details, relation, evidence = flow_details(flows, pods)
-    evidence.extend(
-        field(
-            "Service Metadata",
-            f"{r['metadata']['namespace']}/{r['metadata']['name']}, {r['_source']} at {r['_location']}",
-        )
-        for r in resources
-    )
-    evidence.extend(
-        sorted(
-            {
-                field(
-                    "EndpointSlice",
-                    f"{c['endpoint_slice']['name']}, {c['endpoint_slice']['source']} at {c['endpoint_slice']['location']}",
-                )
-                for c in candidates
-            }
-        )
-    )
-    evidence.extend(
-        field("Proxy Configuration", f"{mode}, {source}") for mode, source in proxy
-    )
-    visible_rules = rules
-    if pod is not None:
-        visible_rules = list(
-            dict.fromkeys(
-                rule
-                for uid in sorted(selected_services)
-                for rule in matched_rules.get(uid, ())
-            )
-        )
-        if rules:
-            evidence.append(
-                field(
-                    "Host Data Plane",
-                    f"{len(rules)} resident objects in host-wide inventories",
-                )
-            )
-    evidence.extend(field(rule.label, rule.detail) for rule in visible_rules)
-    evidence.extend(field("Data Plane Collection", issue) for issue in issues)
-    if limitation:
-        evidence.append(field("Conntrack Collection", limitation))
-    if any(flow["source_uid"] or flow.get("backend_pod_uid") for flow in flows):
-        evidence.append(
-            field(
-                "Pod Attribution",
-                "Kernel cgroup, process FD and socket or conntrack tuple",
-            )
-        )
-    relevant = set(pods) if pod is None else {pod}
-    for (uid, sandbox), facts in metadata.sandboxes.items():
-        for fact in facts:
-            if uid in relevant and fact.get("cni"):
-                evidence.append(
-                    field(
-                        "CNI Attachment",
-                        f"{pod_label(pods, uid)}, sandbox {sandbox}, {', '.join(fact['cni'])}, interface {fact.get('cni_interface')}",
-                    )
-                )
+    paths, graph, details, relation = flow_details(flows, pods)
     lines = []
     if pod is not None:
         ns = {
@@ -856,13 +782,12 @@ def reports(context, module, index, files, catalog, metadata, pod):
             )
         )
     for title, block in (
-        ("SERVICE INFORMATION", service_details(resources, proxy, matched_rules)),
+        ("SERVICE INFORMATION", service_details(resources, modes, matched_rules)),
         ("SERVICE BACKENDS", candidate_section(candidates, pods)),
         ("TRAFFIC PATH", paths),
         ("NETWORK PATH", graph),
         ("CONNTRACK DETAILS", details),
         ("TRAFFIC RELATION", relation),
-        ("MEMORY EVIDENCE", evidence),
     ):
         lines.extend((f"[{title}]", *(block or [MISSING]), ""))
     yield "\n".join(map(output.printable, lines)).rstrip()
