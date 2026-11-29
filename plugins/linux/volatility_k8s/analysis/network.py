@@ -111,6 +111,12 @@ def pod_host_sharing(uid, sandboxes, containers, index, topology):
 def topology_rows(index, topology, metadata):
     tasks_by_pod = defaultdict(lambda: defaultdict(list))
     witnesses = defaultdict(dict)
+    devices = {
+        device["device_address"]: device
+        for namespace in topology.namespaces.values()
+        for device in namespace["interfaces"]
+        if device.get("device_address") is not None
+    }
     for address, record in index.items():
         if record.owner.status == "workload":
             uid, cid = record.owner.uid, record.owner.cid
@@ -251,6 +257,26 @@ def topology_rows(index, topology, metadata):
             )
             for device in details["interfaces"]:
                 value = {**device, "netns_address": ns, "netns_inum": inum}
+                peer = devices.get(device.get("peer_device_address"))
+                if peer is not None:
+                    peer_ns = topology.namespaces.get(
+                        device.get("peer_netns_address"), {}
+                    )
+                    value.update(
+                        peer_name=peer.get("name"),
+                        peer_ifindex=peer.get("ifindex"),
+                        peer_netns_inum=peer_ns.get("netns_inum"),
+                    )
+                if device.get("upper_devices"):
+                    value["upper_devices"] = [
+                        edge
+                        | {
+                            "netns_inum": topology.namespaces.get(
+                                edge.get("netns_address"), {}
+                            ).get("netns_inum")
+                        }
+                        for edge in device["upper_devices"]
+                    ]
                 address = device.get("device_address")
                 device_location = (
                     f"{location}, net_device VA {address:#x}" if address else location
@@ -525,6 +551,8 @@ def socket_rows(
     _, observations, holders, _, _ = inventory
     for record, identity, holder, socket in observations:
         value = {**socket, **holder, "holders": holders[identity]}
+        if peer := socket.get("peer"):
+            value["peer"] = {**peer, "holders": holders["sock", peer["sock_address"]]}
         issues = socket.get("issues") or {}
         status = "observed"
         if issues:

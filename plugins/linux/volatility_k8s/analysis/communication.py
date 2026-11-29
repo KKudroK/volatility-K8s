@@ -18,7 +18,6 @@ class Destination(NamedTuple):
     kind: str
     name: str
     uid: Optional[str]
-    basis: str
 
 
 def endpoint(sock, side):
@@ -137,50 +136,29 @@ def destination(
             )
         )
     ):
-        return Destination(
-            "AMBIGUOUS",
-            str(ip),
-            None,
-            "PodStatus IP conflicts with observed interface ownership",
-        )
+        return Destination("AMBIGUOUS", str(ip), None)
     candidates = {p for p in (peer_uid, direct, *recorded) if p}
     if len(candidates) > 1 or len(matches) > 1 or (matches and candidates):
-        return Destination(
-            "AMBIGUOUS", str(ip), None, "Conflicting workload or Service evidence"
-        )
+        return Destination("AMBIGUOUS", str(ip), None)
     if len(peer_uids) > 1:
-        return Destination(
-            "AMBIGUOUS", str(ip), None, "Peer socket has multiple owners"
-        )
+        return Destination("AMBIGUOUS", str(ip), None)
     if matches:
         sid, namespace, name = next(iter(matches))
         return Destination(
             "SERVICE",
             f"{topology.value(name)} ({topology.value(namespace)})",
             sid,
-            "Service ClusterIP, port and protocol",
         )
     if candidates:
         did = next(iter(candidates))
-        basis = (
-            "Reciprocal socket tuple"
-            if peer_uid
-            else (
-                "Unique Pod namespace interface address"
-                if direct
-                else "Observed PodStatus IP"
-            )
-        )
         kind = "SAME POD" if did == uid else "POD"
         if not (peer_uid or direct):
             kind = "POD CANDIDATE"
-        return Destination(kind, pod_label(pods, did), did, basis)
+        return Destination(kind, pod_label(pods, did), did)
     if ip.is_loopback and ns is not None:
-        return Destination(
-            "LOCAL NETNS", str(ip), None, "Loopback in the socket network namespace"
-        )
+        return Destination("LOCAL NETNS", str(ip), None)
     if net.host_netns is not None and assigned.get(ip) == {net.host_netns}:
-        return Destination("HOST", str(ip), None, "Unique host interface address")
+        return Destination("HOST", str(ip), None)
 
     try:
         local = network.canonical_address(sock.get("local_address"))
@@ -195,15 +173,8 @@ def destination(
         and ns is not None
         and ns in assigned.get(local, ())
     ):
-        return Destination(
-            "EXTERNAL CANDIDATE",
-            str(ip),
-            None,
-            "Public unicast address without a workload or Service match in the dump",
-        )
-    return Destination(
-        "UNRESOLVED", str(ip), None, "No unique destination in the available evidence"
-    )
+        return Destination("EXTERNAL CANDIDATE", str(ip), None)
+    return Destination("UNRESOLVED", str(ip), None)
 
 
 def unix_address(sock, side):
@@ -272,7 +243,6 @@ def details(
                 field("Destination Type", target.kind),
                 field("Destination IP", topology.value(sock.get("remote_address"))),
                 field("Destination Port", topology.value(sock.get("remote_port"))),
-                field("Destination Basis", target.basis),
             )
         )
         if target.uid:
@@ -292,12 +262,7 @@ def details(
                 field("Shared Socket Holder", owner_details(same, pods, labels))
             )
     if sock.get("issues"):
-        result.append(
-            field(
-                "Socket Evidence",
-                socket_status(sock) + " (" + ", ".join(sorted(sock["issues"])) + ")",
-            )
-        )
+        result.append(field("Socket Read Status", socket_status(sock)))
     return result
 
 
@@ -365,7 +330,6 @@ def render(uid, name, ns, ips, observations, inventory, diagnostics, pods, label
                     local,
                     endpoint(sock, "remote"),
                     state,
-                    socket_status(sock),
                 )
             )
         if target:
@@ -389,7 +353,6 @@ def render(uid, name, ns, ips, observations, inventory, diagnostics, pods, label
                 "LOCAL ADDRESS",
                 "REMOTE ADDRESS",
                 "STATE",
-                "EVIDENCE",
             ),
             connections,
         ),

@@ -220,9 +220,9 @@ def shared_lines(uid, identities, mount_groups, inode_groups):
         )
         yield ""
 
-    for inode, group in inode_groups:
+    for _, group in inode_groups:
         numbers = sorted({f.inode for f in group if f.inode != "-"})
-        yield f"File inode: {', '.join(numbers) or MISSING} (kernel address {inode:#x})"
+        yield f"File inode: {', '.join(numbers) or MISSING}"
         yield from sorted(
             {
                 f"  {peer_name(f, uid, identities)} PID {output.cell(f.pid)} FD {f.fd} → {f.path}"

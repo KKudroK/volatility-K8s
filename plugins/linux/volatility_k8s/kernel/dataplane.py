@@ -166,7 +166,7 @@ def nftables(reader, net):
             mode = "nftables" if native else ("iptables" if name == "nat" else None)
             yield Evidence(
                 "Kernel Service Chain",
-                f"nftables table {name}, chain {label}, nft_chain VA {cp:#x}",
+                f"nftables table {name}, chain {label}",
                 mode,
                 label,
             )
@@ -254,7 +254,7 @@ def xtables(reader, net):
             size = reader.number(private + info["size"], "unsigned int")
             count = reader.number(private + info["number"], "unsigned int")
             if 0 < size <= 64 << 20 and 0 < count <= 262144:
-                for chain, action, pos in legacy_rules(
+                for chain, action, _ in legacy_rules(
                     reader,
                     private + info["entries"],
                     size,
@@ -266,7 +266,7 @@ def xtables(reader, net):
                         "Kernel Service Chain"
                         if action == "chain marker"
                         else "Kernel Service Rule",
-                        f"iptables {'IPv4' if family == 2 else 'IPv6'} {name}/{chain}, {action}, entry VA {pos:#x}",
+                        f"iptables {'IPv4' if family == 2 else 'IPv6'} {name}/{chain}, {action}",
                         "iptables" if name == "nat" else None,
                         chain,
                     )
@@ -310,7 +310,7 @@ def virtual_servers(reader, net, frontends):
             ):
                 yield Evidence(
                     "IPVS Virtual Service",
-                    f"{endpoint[0]} port {endpoint[1]}/{protocol}, ip_vs_service VA {ptr:#x}",
+                    f"{endpoint[0]} port {endpoint[1]}/{protocol}",
                     "ipvs",
                     frontend=frontend,
                 )

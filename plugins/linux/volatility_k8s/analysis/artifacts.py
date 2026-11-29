@@ -76,12 +76,7 @@ def artifact_groups(found, mounts_by_task, labels):
         )
         path = info.get("path") or MISSING
         inode = (result["superblock"], result["inode_va"]) if result else None
-        origin = info["origin"]
-        layer = {
-            "overlay_upper_dentry": "OverlayFS Upper Layer",
-            "overlay_upper": "OverlayFS Upper Layer",
-            "overlay_backing": "OverlayFS Lower Layer",
-        }.get(origin)
+        layer = recovery.OVERLAY_LAYERS.get(info["origin"])
         if layer is None and mounted and mounted.volume != "-":
             layer = mounted.kind
         if layer is None:
@@ -95,7 +90,6 @@ def artifact_groups(found, mounts_by_task, labels):
                 "descriptors": set(),
                 "scopes": set(),
                 "backing": set(),
-                "errors": set(),
             }
         group = groups[key]
         if "fd" in info:
@@ -103,16 +97,12 @@ def artifact_groups(found, mounts_by_task, labels):
         group["scopes"].add(info.get("path_scope", "container"))
         if info.get("backing_path"):
             group["backing"].add(info["backing_path"])
-        if item.error:
-            group["errors"].add(item.error)
     return groups
 
 
 def artifact_details(path, cid, name, mounted, layer, deleted, group):
     result = group["result"]
-    filesystem = result.get("filesystem") if result else None
     path = output.printable(path)
-    source = "tmpfs" if filesystem == "tmpfs" else "Page Cache" if result else MISSING
     summary = [
         ("File Path", path),
         ("Pod", name),
@@ -121,7 +111,6 @@ def artifact_details(path, cid, name, mounted, layer, deleted, group):
         ("Mount Point", mounted.path if mounted else MISSING),
         ("Volume", mounted.volume if mounted else "-"),
         ("Storage Layer", layer),
-        ("Source", source),
         ("Path Scope", ", ".join(sorted(group["scopes"]))),
         ("Deleted", "YES" if deleted else "NO" if deleted is False else MISSING),
     ]
@@ -141,7 +130,6 @@ def artifact_details(path, cid, name, mounted, layer, deleted, group):
         summary.extend(
             (
                 ("Inode", output.cell(result["inode"])),
-                ("Inode Address", f"{result['inode_va']:#x}"),
                 ("File Size", f"{result['file_size']} bytes"),
                 ("Recovered", f"{result['recovered_bytes']} bytes"),
                 ("Recovered Ranges", ranges(result["ranges"])),
@@ -166,8 +154,6 @@ def artifact_details(path, cid, name, mounted, layer, deleted, group):
     for backing in sorted(group["backing"]):
         summary.append(("Backing Path", output.printable(backing)))
     summary.append(("Status", status(result)))
-    for error in sorted(group["errors"]):
-        summary.append(("Read/Export Error", output.printable(error)))
     yield from (f"{key:<19}: {value}" for key, value in summary)
 
 
@@ -313,11 +299,6 @@ def reports(module, index, catalog, metadata, observed, pod, opener):
             groups.items(), key=lambda entry: (entry[0][1], entry[0][0])
         ):
             result = group["result"]
-            source = (
-                ("tmpfs" if result.get("filesystem") == "tmpfs" else "PageCache")
-                if result
-                else MISSING
-            )
             recovered = (
                 f"{result['recovered_bytes']}/{result['file_size']}"
                 if result
@@ -327,7 +308,6 @@ def reports(module, index, catalog, metadata, observed, pod, opener):
                 (
                     output.cell(path),
                     group["container"],
-                    source,
                     recovered,
                     status(result),
                 )
@@ -352,9 +332,7 @@ def reports(module, index, catalog, metadata, observed, pod, opener):
             )
         lines.append("[RECOVERABLE FILE ARTIFACTS]")
         lines.extend(
-            output.text_table(
-                ("FILE PATH", "CONTAINER", "SOURCE", "RECOVERED", "STATUS"), table
-            )
+            output.text_table(("FILE PATH", "CONTAINER", "RECOVERED", "STATUS"), table)
             if table
             else [MISSING]
         )

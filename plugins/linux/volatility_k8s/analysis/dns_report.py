@@ -1,6 +1,5 @@
 """Render standalone DNS and Service discovery from resident evidence."""
 
-import hashlib
 from collections import defaultdict
 from pathlib import PurePosixPath
 
@@ -38,10 +37,6 @@ def field(label, value):
 
 def listed(values):
     return ", ".join(str(value) for value in values) if values else None
-
-
-def evidence(obj):
-    return f"{obj['_source']} at {obj['_location']}"
 
 
 def heading(title, lines):
@@ -117,7 +112,7 @@ def config_file(catalog, address, path):
 
 def component_config(catalog, address, component, configured, task):
     if configured in ("", "stdin"):
-        return (), None
+        return ()
     if configured is not None and PurePosixPath(configured).is_absolute():
         paths = (configured,)
     else:
@@ -141,15 +136,15 @@ def component_config(catalog, address, component, configured, task):
                 (cwd.rstrip("/") + "/Corefile",) if cwd and cwd.startswith("/") else ()
             )
     for path in paths:
-        raw, location = config_file(catalog, address, path)
+        raw, _ = config_file(catalog, address, path)
         if raw:
             try:
                 blocks = dns_config.corefile(raw)
             except ValueError:
                 continue
             if blocks:
-                return blocks, f"{location}, SHA-256 {hashlib.sha256(raw).hexdigest()}"
-    return (), None
+                return blocks
+    return ()
 
 
 def pod_declarations(objects):
@@ -194,19 +189,18 @@ def resolver_lines(index, metadata, pods, catalog, selected):
         if not declared:
             lines.append(field("DNS Policy", None))
         seen = set()
-        for obj, spec in declared:
+        for _, spec in declared:
             policy = spec.get("dnsPolicy")
             values = (
                 field("DNS Policy", policy if policy in dns_config.POLICIES else None),
                 field("Declared DNSConfig", spec.get("dnsConfig")),
-                field("Pod Spec Source", evidence(obj)),
             )
             if values not in seen:
                 lines.extend(values)
                 seen.add(values)
         if not by_uid[uid]:
             lines.append(field("Resolver File", None))
-        for location, (config, cids) in sorted(by_uid[uid].items()):
+        for _, (config, cids) in sorted(by_uid[uid].items()):
             namespace = pods[uid][1]
             prefix = f"{namespace}.svc." if namespace else None
             search_domains = (
@@ -225,7 +219,6 @@ def resolver_lines(index, metadata, pods, catalog, selected):
                     field("Service Search Domain", listed(search_domains)),
                     field("Resolver Options", listed(config["options"])),
                     field("Container IDs", listed(sorted(cids))),
-                    field("Resolver Source", location),
                 )
             )
         lines.append("")
@@ -326,9 +319,9 @@ def component_lines(index, components, pods, inventory, metadata, candidates):
 
 
 def component_config_lines(catalog, index, components):
-    lines, zones = [], defaultdict(set)
+    lines, zones = [], set()
     for addr, (component, _, configured) in components.items():
-        blocks, loc = component_config(
+        blocks = component_config(
             catalog, addr, component, configured, index[addr].task
         )
         pid = index[addr].pid
@@ -338,7 +331,6 @@ def component_config_lines(catalog, index, components):
                 f"{component} PID {pid}" if isinstance(pid, int) else component,
             )
         )
-        lines.append(field("Corefile Source", loc))
         if configured:
             lines.append(field("Corefile Argument", configured))
         for block in blocks:
@@ -356,8 +348,7 @@ def component_config_lines(catalog, index, components):
             )
             for directive in block["directives"]:
                 lines.append(field("Directive", " ".join(directive)))
-            for name in block["domains"]:
-                zones[name].add(loc)
+            zones.update(block["domains"])
         lines.append("")
     return lines, zones
 
@@ -402,7 +393,7 @@ def socket_links(metadata, inventory, pod):
 
 
 def backend_index(metadata, candidates):
-    indexed = defaultdict(dict)
+    indexed = defaultdict(set)
     current = {obj["metadata"]["uid"]: obj for obj in metadata.services}
     slices = {obj["metadata"]["uid"]: obj for obj in metadata.endpoint_slices}
     for candidate in candidates:
@@ -421,9 +412,7 @@ def backend_index(metadata, candidates):
             candidate["ready"],
             candidate["service_port"],
         )
-        indexed[service["metadata"]["uid"]].setdefault(key, set()).add(
-            f"{ref['name']} (UID {ref['uid']}), {ref['source']} at {ref['location']}"
-        )
+        indexed[service["metadata"]["uid"]].add(key)
     return indexed
 
 
@@ -458,7 +447,7 @@ def discovery_records(metadata, observations, backends):
 
 
 def service_sections(metadata, matched, zones, backends, sockets, pods, scoped):
-    discovery, relation, evidence_lines = [], [], set()
+    discovery, relation = [], []
     fqdn = defaultdict(set)
     for sid, name in matched:
         fqdn[sid].add(name)
@@ -506,25 +495,14 @@ def service_sections(metadata, matched, zones, backends, sockets, pods, scoped):
                 "",
             )
         )
-        evidence_lines.add(
-            field(
-                "Service Metadata",
-                f"{meta['namespace']}/{meta['name']} (UID {sid}), "
-                + evidence(resource),
-            )
-        )
         children = {}
-        for key, origins in sorted(
-            backends[sid].items(), key=lambda item: str(item[0])
-        ):
+        for key in sorted(backends[sid], key=str):
             address, port, protocol, ready, service_port = key
             label = format_endpoint(address, port)
             label += f"/{protocol}" if protocol and port else ""
             detail = f", ready={str(ready).lower()}" if ready is not None else ""
             detail += f", service port={service_port}" if service_port else ""
             children[f"Backend Candidate: {label}{detail}"] = {}
-            for origin in origins:
-                evidence_lines.add(field("EndpointSlice", origin))
         for uid, cid, pid, fd, local, remote, protocol, state in sorted(
             sockets[sid], key=str
         ):
@@ -545,26 +523,16 @@ def service_sections(metadata, matched, zones, backends, sockets, pods, scoped):
             else:
                 branches = service_branch
             relation.extend((name, *volumes.mapping_lines(branches), ""))
-    return discovery, relation, sorted(evidence_lines)
+    return discovery, relation
 
 
-def wire_sections(observations, pods):
+def wire_sections(observations):
     recovered, queries = defaultdict(set), defaultdict(set)
-    locations = defaultdict(set)
-    for record, mm, address, message in observations:
-        uid = owner_uid(record)
-        source = f"PID {record.pid}, VA {address:#x}"
-        if uid:
-            source += (
-                f", {pod_name(pods, uid)}, Pod UID {uid}, container {record.owner.cid}"
+    for _, _, _, message in observations:
+        for answer in message.answers:
+            recovered[answer.name, dns.RECORD_TYPES[answer.type], answer.address].add(
+                answer.ttl
             )
-        locations[message.sha256].add((mm, address, source))
-        keys = (
-            (a.name, dns.RECORD_TYPES[a.type], a.address, a.ttl)
-            for a in message.answers
-        )
-        for name, kind, answer, ttl in keys:
-            recovered[name, kind, answer].add(ttl)
         if not message.answers:
             q = message.questions[0]
             queries[q.name, dns.RECORD_TYPES.get(q.type, "ANY")].add(message.id)
@@ -574,32 +542,7 @@ def wire_sections(observations, pods):
     query_rows = [
         (n, t, listed(sorted(ids))) for (n, t), ids in sorted(queries.items())
     ]
-    wire = {}
-    for _, _, _, message in observations:
-        wire[message.sha256] = message
-    detail = []
-    for digest, message in wire.items():
-        if message.answers:
-            answers = listed(
-                f"{a.name} {dns.RECORD_TYPES[a.type]} {a.address} TTL {a.ttl}"
-                for a in message.answers
-            )
-            label = "DNS Response"
-        else:
-            q = message.questions[0]
-            answers = f"{q.name} {dns.RECORD_TYPES.get(q.type, 'ANY')}"
-            label = "DNS Query"
-        copies = len({(mm, ptr) for mm, ptr, _ in locations[digest]})
-        detail.append(
-            field(
-                label,
-                f"{answers}; ID {message.id}; wire {message.length} bytes; locations {copies}; SHA-256 {digest}",
-            )
-        )
-        detail.extend(
-            field("Process Memory", src) for _, _, src in sorted(locations[digest])
-        )
-    return rows, query_rows, detail
+    return rows, query_rows
 
 
 def reports(context, module, index, files, catalog, metadata, pod):
@@ -645,45 +588,24 @@ def reports(context, module, index, files, catalog, metadata, pod):
         )
     )
     lines += heading("DNS CONFIGURATION", config + resolver)
-    recovered, query_rows, wire = wire_sections(observations, pods)
+    recovered, query_rows = wire_sections(observations)
     lines += heading(
         "RECOVERED DNS RECORDS",
         list(output.text_table(("DNS NAME", "TYPE", "ANSWER", "TTL"), recovered))
         if recovered
         else [],
     )
+    if limitations:
+        lines.append(field("DNS Scan Status", "INCOMPLETE"))
     if query_rows:
         lines.extend(("", "DNS QUERY ARTIFACTS"))
         lines.extend(output.text_table(("DNS NAME", "TYPE", "MESSAGE ID"), query_rows))
     backends = backend_index(metadata, candidates)
     matched = discovery_records(metadata, observations, backends)
     links = socket_links(metadata, inventory, pod)
-    discovery, relation, sources = service_sections(
+    discovery, relation = service_sections(
         metadata, matched, zones, backends, links, pods, pod is not None
     )
     lines += heading("SERVICE DISCOVERY", discovery)
     lines += heading("DNS RESOLUTION RELATION", relation)
-    sources.extend(wire)
-    sources.extend(
-        field("Configured Domain", f"{zone}, {', '.join(sorted(paths))}")
-        for zone, paths in sorted(zones.items())
-    )
-    sources.extend(
-        field("DNS Scan", f"{row.location}, {row.reason}") for row in limitations
-    )
-    if wire:
-        sources.extend(
-            (
-                field("Cache Membership", None),
-                field("DNS Exchange Time", None),
-            )
-        )
-    if links:
-        sources.append(
-            field(
-                "Pod Mapping",
-                "Kernel task cgroup, FD table and Service socket endpoint",
-            )
-        )
-    lines += heading("MEMORY EVIDENCE", sources)
     yield "\n".join(map(output.printable, lines)).strip()
