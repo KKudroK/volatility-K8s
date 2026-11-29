@@ -117,3 +117,49 @@ def test_socketless_dnat_does_not_attribute_an_owner(count):
     assert value["tcp_state"] == "TCP_CONNTRACK_TIME_WAIT"
     assert not isinstance(row.pod_uid, str) and "backend_pod_uid" not in value
     assert bool(value["service"]) == (count == 1)
+
+
+@pytest.mark.parametrize(
+    ("variant", "expected"),
+    [
+        ("paired", True),
+        ("no_child", False),
+        ("no_sandbox", False),
+        ("different_owner", False),
+        ("active_uid", False),
+        ("active_container", False),
+        ("overlapping_child_id", False),
+    ],
+)
+def test_detached_runtime_identity_needs_matching_sandbox_and_child(variant, expected):
+    from collections import defaultdict
+    from volatility3.plugins.linux.volatility_k8s.analysis import workloads
+
+    table = defaultdict(dict)
+
+    def add(uid, cid, sid):
+        workloads.add_identity(
+            table,
+            (uid, cid, sid, "default", "client", None, 0),
+            "containerd CRI v1",
+            "process VA " + cid,
+        )
+
+    if variant != "no_sandbox":
+        add("former", "sandbox", "sandbox")
+    if variant != "no_child":
+        add("other" if variant == "different_owner" else "former", "child", "sandbox")
+    if variant == "overlapping_child_id":
+        add("other", "child", "other-sandbox")
+    seen = {"former"} if variant == "active_uid" else set()
+    active = {"child"} if variant == "active_container" else set()
+    result = list(workloads.detached_cri_identities(table, seen, active))
+    assert bool(result) == expected
+    if result:
+        assert result[0]["metadata"] == {
+            "name": "client",
+            "uid": "former",
+            "namespace": "default",
+        }
+        assert "no observed task" in result[0]["_source"]
+        assert "status" not in result[0]

@@ -358,6 +358,9 @@ def describe(metadata, records, inventory, identity, objects):
             if isinstance(value, str)
             else [],
         )
+    for obj in objects:
+        if obj.get("_cri_identity_only"):
+            report.show("Identity Evidence", [(source(obj), None)])
     current = [obj for obj in objects if not obj.get("_historical")] or objects
     meta = [
         (obj["metadata"], source(obj))

@@ -837,6 +837,41 @@ def add_identity(identities, ident, source, location):
         identities[ident[0], ident[1]].setdefault(ident, (source, location))
 
 
+def detached_cri_identities(runtime, observed_uids, active_cids):
+    """Pair a sandbox and a child container without assigning a live task."""
+    by_sandbox = defaultdict(dict)
+    owners = defaultdict(set)
+    for observations in runtime.values():
+        for ident, (source, location) in observations.items():
+            if source != "containerd CRI v1":
+                continue
+            uid, cid, sid, namespace, name, _, _ = ident
+            owner = (uid, namespace, name)
+            owners[cid].add((sid, owner))
+            by_sandbox[sid].setdefault(owner, {}).setdefault(cid, location)
+    for sid, identities in by_sandbox.items():
+        if len(identities) != 1 or sid in active_cids:
+            continue
+        (uid, namespace, name), witnesses = next(iter(identities.items()))
+        if uid in observed_uids or sid not in witnesses:
+            continue
+        child = next(
+            (
+                cid
+                for cid in witnesses
+                if cid != sid and cid not in active_cids and len(owners[cid]) == 1
+            ),
+            None,
+        )
+        if child is not None and len(owners[sid]) == 1:
+            yield {
+                "metadata": {"uid": uid, "namespace": namespace, "name": name},
+                "_cri_identity_only": True,
+                "_source": "containerd CRI sandbox and container (no observed task)",
+                "_location": f"{witnesses[sid]}, sandbox {sid}; {witnesses[child]}, container {child}",
+            }
+
+
 def resolve_identities(result, candidates, active):
     pod_names = defaultdict(set)
     for (uid, cid), records in candidates.items():
@@ -1013,6 +1048,7 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
                 inputs.kinds,
                 **({"sandbox_network": True} if inputs.topology_report else {}),
                 **({"pod_dns": True} if inputs.dns_report else {}),
+                **({"detached_cri": True} if inputs.statuses else {}),
             ):
                 loc = f"{comm} PID {r.pid}, process VA {pos:#x}"
                 if kind == "cri":
@@ -1042,6 +1078,9 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
         except kubernetes.ERRORS:
             continue
     resolve_identities(result, runtime, active)
+    if inputs.statuses:
+        for obj in detached_cri_identities(runtime, pod_uids, active_cids):
+            result.observations[obj["metadata"]["uid"]].append(obj)
     if inputs.topology_report:
         for (uid, cid), entry in result.attempts.items():
             sid = entry[0][2]

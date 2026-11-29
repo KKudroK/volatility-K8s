@@ -822,6 +822,7 @@ def memory_records(
     *,
     sandbox_network=False,
     pod_dns=False,
+    detached_cri=False,
 ):
     from volatility3.plugins.linux.volatility_k8s.records import sandbox
 
@@ -866,7 +867,7 @@ def memory_records(
                 if kind == "cri":
                     raw = read_json(layer, pos, end, strict=sandbox_network)
                     ident = containerd.cri(raw)
-                    if ident and ident[0] in uids:
+                    if ident and (ident[0] in uids or detached_cri):
                         yield "cri", ident, pos
                         if sandbox_network and ident[1] == ident[2]:
                             yield (
