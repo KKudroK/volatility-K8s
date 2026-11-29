@@ -308,7 +308,11 @@ def flow_values(
                 and item["service_port"] in service_ports
                 for item in candidates.get(sid, ())
             )
-        if "DNAT" in changes and sid and (frontend == "ClusterIP" or corroborated):
+        if value.get("conntrack_only") and sid:
+            frontend = "ClusterIP"
+            corroborated = None
+            kind = "DNAT (CLUSTERIP MATCH, NO SOCKET OWNER)"
+        elif "DNAT" in changes and sid and (frontend == "ClusterIP" or corroborated):
             kind = "SERVICE DNAT"
         elif "DNAT" in changes:
             kind = "DNAT (SERVICE UNCONFIRMED)"
@@ -634,6 +638,8 @@ def flow_details(flows, pods):
             )
         if flow.get("reason"):
             path.append(field("Evidence", flow["reason"]))
+        if flow.get("tcp_state"):
+            path.append(field("Conntrack TCP state", flow["tcp_state"]))
         path.append("")
 
         target = {f"{display(backend)} ({display(chosen)})": {}} if chosen else {}

@@ -315,11 +315,18 @@ def translation_value(entry, protocol):
     return value
 
 
-def translation_row(entry, protocol, reason, limitation):
+def translation_row(
+    entry, protocol, reason, limitation, *, ownerless=False, service=None
+):
+    value = translation_value(entry, protocol)
+    if ownerless:
+        value.update(
+            service=service, conntrack_only=True, tcp_state=entry.get("tcp_state")
+        )
     return workloads.evidence(
         renderers.NotApplicableValue(),
         "conntrack_translation",
-        json.dumps(translation_value(entry, protocol), sort_keys=True),
+        json.dumps(value, sort_keys=True),
         CONNTRACK_SOURCE,
         f"nf_conn VA {entry['address']:#x}",
         status="partial" if limitation else "observed",
@@ -479,6 +486,39 @@ def traffic_rows(
             )
 
     unassessed = set()
+    # A socket may have closed while its host NAT entry is still resident.
+    # Match only the declared ClusterIP; an address does not identify a Pod.
+    cluster_ports = port_index(metadata)
+    for key, entries in by_original.items():
+        if host is None or key in inventory.tuples:
+            continue
+        _, protocol, _, _, destination, port = key
+        matching = cluster_ports.get((destination, port, protocol), ())
+        service = matching[0] if len(matching) == 1 else None
+        scoped = [
+            e
+            for e in entries
+            if e.get("netns_address") in (None, host) and e.get("zone") in (None, 0)
+        ]
+        if len(scoped) != 1:
+            continue
+        entry = scoped[0]
+        if (
+            entry.get("netns_address") != host
+            or entry.get("zone") != 0
+            or not has_destination_translation(entry)
+            or unexplained_reply_destination(entry)
+        ):
+            continue
+        reason = "Host conntrack translation; no source socket owner recovered"
+        if limitation:
+            reason += f". Partial table: {limitation}"
+        yield translation_row(
+            entry, protocol, reason, limitation, ownerless=True, service=service
+        )
+        if service:
+            assessed_services.add((service["uid"], port, protocol))
+
     for candidate in candidates:
         service = candidate["service"]
         group = (

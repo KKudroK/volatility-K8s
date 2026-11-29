@@ -226,6 +226,13 @@ def _record(module, layer, address, zones_disabled):
         "netns_inum": netns_inum,
         "zone": 0 if zones_disabled else _optional(lambda: _zone(conn)),
         "status": _optional(lambda: int(conn.status)),
+        "tcp_state": _optional(
+            lambda: module.get_enumeration("tcp_conntrack").lookup(
+                int(conn.proto.tcp.state)
+            )
+        )
+        if protocol == 6
+        else None,
     }
 
 

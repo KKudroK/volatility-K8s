@@ -75,6 +75,10 @@ def pod_declarations(metadata, uid):
     for spec in specs:
         for vol in inspection.dict_items(spec.get("volumes")):
             if vol.get("name"):
+                # JSON omits zero values that protobuf writes explicitly.
+                claim = vol.get("persistentVolumeClaim")
+                if wire_spec and isinstance(claim, dict):
+                    vol = {**vol, "persistentVolumeClaim": {"readOnly": False, **claim}}
                 volumes[vol["name"]].append(vol)
         for _, group, _ in inspection.GROUPS:
             for container in inspection.dict_items(spec.get(group)):
@@ -83,6 +87,8 @@ def pod_declarations(metadata, uid):
                         normalized = dict(mp)
                         if wire_spec:
                             normalized.setdefault("readOnly", False)
+                            normalized.setdefault("subPath", "")
+                            normalized.setdefault("subPathExpr", "")
                         mounts[container["name"], mp["mountPath"]].append(normalized)
 
     def agreed(values):
