@@ -107,15 +107,15 @@ def container_status_observations(status):
         name = entry.get("name")
         state = entry.get("state") or {}
         if (
-            not cid
-            or not name
+            not name
             or names[group, name] != 1
-            or ids[cid] != 1
-            or len(state) != 1
+            or (cid and ids[cid] != 1)
+            or (not cid and entry.get("containerID") not in (None, ""))
+            or len(state) > 1
         ):
             continue
-        mode, value = next(iter(state.items()))
-        if mode not in ("running", "waiting", "terminated") or not isinstance(
+        mode, value = next(iter(state.items()), (None, {}))
+        if mode not in (None, "running", "waiting", "terminated") or not isinstance(
             value, dict
         ):
             continue
@@ -123,12 +123,11 @@ def container_status_observations(status):
         previous = last_state.get("terminated")
         previous_id = (
             workloads.full_cid(previous.get("containerID"))
-            if mode == "running"
-            and last_state.keys() == {"terminated"}
-            and isinstance(previous, dict)
+            if last_state.keys() == {"terminated"} and isinstance(previous, dict)
             else None
         )
-        yield cid, (group, name, mode, previous_id)
+        if (cid and mode) or previous_id:
+            yield cid, (group, name, mode, previous_id)
 
 
 def pod_declarations(metadata, uid, container_ids, *, sandbox_ids=()):
@@ -139,30 +138,36 @@ def pod_declarations(metadata, uid, container_ids, *, sandbox_ids=()):
         if not obj.get("_historical") and obj.get("metadata", {}).get("uid") == uid
     ]
     matches = defaultdict(list)
+    replacements = defaultdict(set)
     for obj in objects:
         for cid, state in container_status_observations(obj.get("status") or {}):
-            if cid not in sandbox_ids:
+            if cid in sandbox_ids:
+                continue
+            if cid:
                 matches[cid].append((obj, state))
+            group, name, mode, previous_id = state
+            # Waiting records and partial status patches may have no current ID.
+            if (
+                previous_id in container_ids
+                and (not cid or (previous_id == cid and mode != "running"))
+                and matches_runtime_name(metadata, uid, previous_id, name)
+            ):
+                replacements[previous_id].add((group, name))
 
     latest = {cid: workloads.latest_matches(states) for cid, states in matches.items()}
     slots = defaultdict(list)
-    replacements = defaultdict(set)
     current = {}
     for cid, observations in latest.items():
-        states = {state[:3] for _, state in observations}
-        if len(states) != 1:
+        identities = {state[:2] for _, state in observations}
+        if len(identities) != 1:
             continue
-        group, name, mode = next(iter(states))
+        group, name = next(iter(identities))
         if not matches_runtime_name(metadata, uid, cid, name):
             continue
-        revision = max(workloads.rank(obj) for obj, _ in observations)
-        current[cid] = group, name, mode, revision
-        if revision >= 0:
-            slots[group, name].append((revision, cid))
         previous_ids = {
             state[3]
             for _, state in matches[cid]
-            if state[:3] == (group, name, mode) and state[3] and state[3] != cid
+            if state[:2] == (group, name) and state[3] and state[3] != cid
         }
         if len(previous_ids) == 1:
             previous_id = next(iter(previous_ids))
@@ -170,6 +175,23 @@ def pod_declarations(metadata, uid, container_ids, *, sandbox_ids=()):
                 metadata, uid, previous_id, name
             ):
                 replacements[previous_id].add((group, name))
+
+        # A patch with only lastState can identify an attempt without stating its mode.
+        mode_observations = workloads.latest_matches(
+            [
+                (obj, state)
+                for obj, state in matches[cid]
+                if state[:2] == (group, name) and state[2] is not None
+            ]
+        )
+        modes = {state[2] for _, state in mode_observations}
+        if len(modes) != 1:
+            continue
+        mode = next(iter(modes))
+        revision = max(workloads.rank(obj) for obj, _ in mode_observations)
+        current[cid] = group, name, mode, revision
+        if revision >= 0:
+            slots[group, name].append((revision, cid))
 
     retired = set()
     for cid, claimed_slots in replacements.items():
