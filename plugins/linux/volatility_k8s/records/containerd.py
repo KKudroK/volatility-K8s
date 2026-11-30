@@ -90,19 +90,26 @@ def status(obj):
 
 
 def declared_security(spec):
-    process = spec.get("process", {})
-    user = process.get("user", {})
+    def object_field(obj, key):
+        child = obj.get(key) if isinstance(obj, dict) else None
+        return child if isinstance(child, dict) else {}
+
+    process = object_field(spec, "process")
+    user = object_field(process, "user")
     result = {
         "oci_" + name: user[name]
         for name in ("uid", "gid")
-        if type(user.get(name)) is int
+        if type(user.get(name)) is int and 0 <= user[name] < 1 << 32
     }
     if type(process.get("noNewPrivileges")) is bool:
         result["oci_no_new_privileges"] = int(process["noNewPrivileges"])
-    caps = process.get("capabilities", {}).get("effective")
-    if isinstance(caps, list) and all(isinstance(c, str) for c in caps):
-        result["oci_capabilities_effective"] = json.dumps(sorted(caps))
-    action = spec.get("linux", {}).get("seccomp", {}).get("defaultAction")
-    if isinstance(action, str):
+    sets = object_field(process, "capabilities")
+    for name in ("effective", "permitted", "bounding", "inheritable", "ambient"):
+        caps = sets.get(name)
+        if isinstance(caps, list) and all(isinstance(cap, str) and cap for cap in caps):
+            result["oci_capabilities_" + name] = json.dumps(sorted(caps))
+    seccomp = object_field(object_field(spec, "linux"), "seccomp")
+    action = seccomp.get("defaultAction")
+    if isinstance(action, str) and action:
         result["oci_seccomp_default_action"] = action
     return result

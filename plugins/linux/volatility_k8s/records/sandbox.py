@@ -28,7 +28,49 @@ def addresses(values):
     return ()
 
 
-def crio_oci(obj, cid):
+def crio_container_oci(obj, cid):
+    # CRI-O internal/factory/container/container.go stores kubelet labels both
+    # as a JSON object and flattened onto the spec (v1.32 and current main).
+    attrs = obj.get("annotations") if isinstance(obj, dict) else None
+    if not isinstance(attrs, dict) or (
+        attrs.get("io.container.manager") != "cri-o"
+        or attrs.get(CRIO + "ContainerType") != "container"
+        or attrs.get(CRIO + "ContainerID") != cid
+    ):
+        return
+    sid = attrs.get(CRIO + "SandboxID")
+    if sid == cid:
+        return
+    try:
+        labels = json.loads(attrs.get(CRIO + "Labels", "{}"))
+        metadata = json.loads(attrs.get(CRIO + "Metadata", "{}"))
+    except (TypeError, ValueError):
+        return
+    if not isinstance(labels, dict) or not isinstance(metadata, dict):
+        return
+    keys = (
+        "io.kubernetes.pod.uid",
+        "io.kubernetes.pod.namespace",
+        "io.kubernetes.pod.name",
+        "io.kubernetes.container.name",
+    )
+    if any(
+        key in labels and key in attrs and labels[key] != attrs[key] for key in keys
+    ):
+        return
+    uid, namespace, pod, name = (labels.get(key, attrs.get(key)) for key in keys)
+    if name is not None and metadata.get("name", name) != name:
+        return
+    name = metadata.get("name", name)
+    if name is not None and (not isinstance(name, str) or not name):
+        return
+    attempt = metadata.get("attempt")
+    if type(attempt) is not int or not 0 <= attempt < 1 << 32:
+        attempt = None
+    return containerd.identity(uid, cid, sid, namespace, pod, name, attempt)
+
+
+def crio_oci(obj, cid, *, network=True):
     attr = obj.get("annotations") or {}
     if (
         attr.get("io.container.manager") != "cri-o"
@@ -54,6 +96,8 @@ def crio_oci(obj, cid):
     )
     if not identity:
         return None, None
+    if not network:
+        return identity, None
     fact = {"runtime": "CRI-O"}
     if attr.get(CRIO + "CNIResult"):
         result = json.loads(attr[CRIO + "CNIResult"])

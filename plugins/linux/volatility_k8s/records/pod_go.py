@@ -19,6 +19,7 @@ EMBEDDED = {
 }
 ALIASES = {"lastState": "LastTerminationState", "metadata": "ObjectMeta"}
 PHASES = {"Pending", "Running", "Succeeded", "Failed", "Unknown"}
+INHERITED_SECURITY_FIELDS = ("runAsUser", "runAsGroup", "seccompProfile")
 
 
 class Reader:
@@ -59,11 +60,32 @@ class Reader:
             if not field or field.lower() not in layout:
                 continue
             child, offset = layout[field.lower()]
+            inherited = selected is proto.SECURITY and key in INHERITED_SECURITY_FIELDS
+            security = form is proto.SECURITY
             try:
-                if offset + self.header(child)[1] > size:
-                    continue
-                value = self.value(child, at + offset, form)
+                child_kind, child_size = self.header(child)
+                if offset + child_size > size:
+                    raise ValueError("reflected field exceeds struct size")
+                address = at + offset
+                value = self.value(child, address, form)
+                if (
+                    value is None
+                    and (inherited or security)
+                    and (
+                        (child_kind, child_size) != (22, 8)
+                        or k.qword(self.layer, address)
+                    )
+                ):
+                    raise ValueError("unreadable reflected security field")
             except k.ERRORS:
+                # A nil pointer permits the Pod default. A failed read does
+                # not establish that the container omitted its override.
+                if inherited:
+                    result.setdefault("_unreadable_fields", []).append(key)
+                elif security:
+                    result[key] = {
+                        "_unreadable_fields": list(INHERITED_SECURITY_FIELDS)
+                    }
                 continue
             if value is None or value == "":
                 continue
@@ -97,7 +119,10 @@ class Reader:
                 return bool(flag)
         elif isinstance(form, list) and kind == 23 and size == 24:
             ptr, length, cap = struct.unpack("<QQQ", self.layer.read(at, 24))
-            if not 0 <= length <= cap <= 256 or (not ptr and cap):
+            # A nil capability list does not record an explicit empty list.
+            if not 0 <= length <= cap <= 256 or (
+                not ptr and (cap or form is proto.CAPABILITY_NAMES)
+            ):
                 return
             elem = k.qword(self.layer, typ + 48)
             stride = self.header(elem)[1]
