@@ -653,6 +653,8 @@ class Metadata:
     services: list = field(default_factory=list)
     endpoint_slices: list = field(default_factory=list)
     container_names: dict = field(default_factory=dict)
+    runtime_container_names: dict = field(default_factory=dict)
+    runtime_sandbox_ids: set = field(default_factory=set)
     names: dict = field(default_factory=dict)
     attempts: dict = field(default_factory=dict)
     sandboxes: dict = field(default_factory=lambda: defaultdict(list))
@@ -847,7 +849,19 @@ def add_identity(identities, ident, source, location):
 def resolve_identities(result, candidates, active):
     pod_names = defaultdict(set)
     for (uid, cid), records in candidates.items():
-        if cid in active.get(uid, ()):
+        if uid not in active:
+            continue
+        names = {
+            v[5] for v in records if v[2] != cid and isinstance(v[5], str) and v[5]
+        }
+        if names:
+            result.runtime_container_names[uid, cid] = names
+        sandbox_ids = {v[2] for v in records}
+        if cid in sandbox_ids:
+            result.runtime_sandbox_ids.add((uid, cid))
+        elif len(sandbox_ids) == 1:
+            result.runtime_sandbox_ids.add((uid, next(iter(sandbox_ids))))
+        if cid in active[uid]:
             pod_names[uid].update((v[3], v[4]) for v in records if v[2] in active[uid])
     for uid, names in pod_names.items():
         if len(names) == 1:

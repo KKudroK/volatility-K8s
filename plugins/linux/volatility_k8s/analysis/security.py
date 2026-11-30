@@ -1,7 +1,7 @@
 """Compare configured and observed security values for each workload execution."""
 
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 from volatility3.framework.constants import linux as linux_constants
 from volatility3.plugins.linux.volatility_k8s.analysis import workloads
@@ -87,8 +87,52 @@ def security_context(spec, container, *, reflected=False):
     return result
 
 
-def pod_declarations(metadata, uid, container_ids):
-    """Bind a PodSpec entry through the current full ID in the matching status list."""
+def matches_runtime_name(metadata, uid, cid, name):
+    names = metadata.runtime_container_names.get((uid, cid))
+    if names:
+        return names == {name}
+    attempt = metadata.attempts.get((uid, cid))
+    return not attempt or attempt[0][5] in (None, "", name)
+
+
+def container_status_observations(status):
+    entries = [
+        (group, entry, workloads.full_cid(entry.get("containerID")))
+        for group, status_key in GROUPS
+        for entry in status.get(status_key, ())
+    ]
+    names = Counter((group, entry.get("name")) for group, entry, _ in entries)
+    ids = Counter(cid for _, _, cid in entries)
+    for group, entry, cid in entries:
+        name = entry.get("name")
+        state = entry.get("state") or {}
+        if (
+            not cid
+            or not name
+            or names[group, name] != 1
+            or ids[cid] != 1
+            or len(state) != 1
+        ):
+            continue
+        mode, value = next(iter(state.items()))
+        if mode not in ("running", "waiting", "terminated") or not isinstance(
+            value, dict
+        ):
+            continue
+        last_state = entry.get("lastState") or {}
+        previous = last_state.get("terminated")
+        previous_id = (
+            workloads.full_cid(previous.get("containerID"))
+            if mode == "running"
+            and last_state.keys() == {"terminated"}
+            and isinstance(previous, dict)
+            else None
+        )
+        yield cid, (group, name, mode, previous_id)
+
+
+def pod_declarations(metadata, uid, container_ids, *, sandbox_ids=()):
+    """Find PodSpec values for current executions and identify retired container IDs."""
     objects = [
         obj
         for obj in metadata.observations.get(uid) or [metadata.pods.get(uid, {})]
@@ -96,29 +140,65 @@ def pod_declarations(metadata, uid, container_ids):
     ]
     matches = defaultdict(list)
     for obj in objects:
-        status = obj.get("status") or {}
-        for group, status_key in GROUPS:
-            for entry in status.get(status_key, ()):
-                cid = workloads.full_cid(entry.get("containerID"))
-                if cid in container_ids and entry.get("name"):
-                    state = entry.get("state") or {}
-                    if len(state) == 1:
-                        mode, value = next(iter(state.items()))
-                        if mode in ("running", "waiting", "terminated") and isinstance(
-                            value, dict
-                        ):
-                            matches[cid].append((obj, (group, entry["name"], mode)))
+        for cid, state in container_status_observations(obj.get("status") or {}):
+            if cid not in sandbox_ids:
+                matches[cid].append((obj, state))
 
-    declarations = {}
-    for cid, observations in matches.items():
-        states = {state for _, state in workloads.latest_matches(observations)}
+    latest = {cid: workloads.latest_matches(states) for cid, states in matches.items()}
+    slots = defaultdict(list)
+    replacements = defaultdict(set)
+    current = {}
+    for cid, observations in latest.items():
+        states = {state[:3] for _, state in observations}
         if len(states) != 1:
             continue
         group, name, mode = next(iter(states))
+        if not matches_runtime_name(metadata, uid, cid, name):
+            continue
+        revision = max(workloads.rank(obj) for obj, _ in observations)
+        current[cid] = group, name, mode, revision
+        if revision >= 0:
+            slots[group, name].append((revision, cid))
+        previous_ids = {
+            state[3]
+            for _, state in matches[cid]
+            if state[:3] == (group, name, mode) and state[3] and state[3] != cid
+        }
+        if len(previous_ids) == 1:
+            previous_id = next(iter(previous_ids))
+            if previous_id in container_ids and matches_runtime_name(
+                metadata, uid, previous_id, name
+            ):
+                replacements[previous_id].add((group, name))
+
+    retired = set()
+    for cid, claimed_slots in replacements.items():
+        observed_slots = {state[:2] for _, state in latest.get(cid, ())}
+        if len(claimed_slots) == 1 and (
+            not observed_slots or observed_slots == claimed_slots
+        ):
+            retired.add(cid)
+
+    declarations = {}
+    for cid in (current.keys() & container_ids) - retired:
+        group, name, mode, revision = current[cid]
+        if mode == "terminated":
+            retired.add(cid)
         if mode != "running":
             continue
+        # A ranked status for a different execution in this slot can supersede it.
+        other_revision = max(
+            (rev for rev, other_cid in slots[group, name] if other_cid != cid),
+            default=-1,
+        )
+        if 0 <= revision <= other_revision:
+            if revision < other_revision:
+                retired.add(cid)
+            continue
         specs = []
-        for obj in objects:
+        for obj, state in matches[cid]:
+            if state[:3] != (group, name, mode):
+                continue
             reflected = "spec" not in obj and "_inspection_spec" in obj
             spec = obj.get("_inspection_spec" if reflected else "spec") or {}
             containers = [c for c in spec.get(group, ()) if c.get("name") == name]
@@ -129,7 +209,7 @@ def pod_declarations(metadata, uid, container_ids):
             name,
             agreed_fields(values for _, values in workloads.latest_matches(specs)),
         )
-    return declarations
+    return declarations, retired
 
 
 def snapshots(modules, index, metadata, selector):
@@ -137,6 +217,8 @@ def snapshots(modules, index, metadata, selector):
     sandbox_ids = defaultdict(set)
     for (uid, _), (ident, _, _) in metadata.attempts.items():
         sandbox_ids[uid].add(ident[2])
+    for uid, cid in metadata.runtime_sandbox_ids:
+        sandbox_ids[uid].add(cid)
     for records, inventory, (name, namespace) in metadata.pod_identities(index):
         uid = inventory.pod_uid
         if not records or (selector is not None and selector != uid):
@@ -145,7 +227,9 @@ def snapshots(modules, index, metadata, selector):
         container_ids = {
             record.owner.cid for record in records if record.owner.status == "workload"
         } - sandboxes
-        declared = pod_declarations(metadata, uid, container_ids)
+        declared, retired = pod_declarations(
+            metadata, uid, container_ids, sandbox_ids=sandboxes
+        )
         entries = []
         for record in sorted(
             records,
@@ -155,10 +239,10 @@ def snapshots(modules, index, metadata, selector):
             ),
         ):
             cid = record.owner.cid if record.owner.status == "workload" else None
-            if cid in sandboxes:
-                continue
             oci, _ = (
-                metadata.declarations.get((uid, cid), ({}, None)) if cid else ({}, None)
+                metadata.declarations.get((uid, cid), ({}, None))
+                if cid in container_ids and cid not in retired
+                else ({}, None)
             )
             container_name, kubernetes = declared.get(cid, (None, {}))
             entries.append(
