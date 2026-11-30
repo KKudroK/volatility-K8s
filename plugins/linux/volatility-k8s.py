@@ -26,7 +26,6 @@ from volatility3.plugins.linux.volatility_k8s.analysis import (
     workloads,
 )
 from volatility3.plugins.linux.volatility_k8s.kernel import (
-    credentials,
     lsm,
     mounts,
     namespaces,
@@ -55,7 +54,7 @@ FEATURES = {
     ),
     "effective_security_context": (
         "process_security_context",
-        "Show and compare applied credentials, capabilities, seccomp, No New Privs, AppArmor and SELinux by Pod",
+        "Show Kubernetes, OCI and observed kernel security values by container and PID",
     ),
     "pod_volumes": (
         "volume_mapping",
@@ -175,8 +174,6 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
                 yield from execution.fd_rows(
                     record, files[address], None if full else fd_items
                 )
-            if security_modules and single != "process_security_context":
-                yield from credentials.rows(record, security_modules)
         if "namespace_isolation" in items and single != "namespace_isolation":
             yield from namespaces.rows(kernel, index)
         if items == {"process_lineage", "namespace_isolation"}:
@@ -214,8 +211,14 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
             return
         if "workload_attribution" in items:
             yield from metadata.pod_rows(index, inputs.pod_list)
-        if items & {"pod_details", "process_security_context"}:
-            yield from metadata.rows(index, None if full else items)
+        if "pod_details" in items:
+            yield from metadata.rows(
+                index, None if full else items, include_security=False
+            )
+        if security_modules:
+            yield from security.rows(
+                security_modules, index, metadata, self.config.get("pod")
+            )
         if single == network.TOPOLOGY:
             yield from topology.reports(
                 self.context, kernel, index, metadata, self.config.get("pod")

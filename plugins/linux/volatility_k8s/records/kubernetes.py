@@ -692,8 +692,21 @@ def json_shape(value, schema):
             if key is None:
                 if not json_shape(value, shape):
                     return False
-            elif key in value and not json_shape(value[key], shape):
-                return False
+            elif key in value:
+                member = value[key]
+                if member is None and (
+                    key == "securityContext"
+                    or schema
+                    in (
+                        pod_proto.POD_SECURITY,
+                        pod_proto.SECURITY,
+                        pod_proto.CAPABILITIES,
+                        pod_proto.SECCOMP_PROFILE,
+                    )
+                ):
+                    continue
+                if not json_shape(member, shape):
+                    return False
         return True
     if isinstance(schema, list):
         return isinstance(value, list) and all(json_shape(v, schema[0]) for v in value)
@@ -822,6 +835,7 @@ def memory_records(
     *,
     sandbox_network=False,
     pod_dns=False,
+    pod_security=False,
 ):
     from volatility3.plugins.linux.volatility_k8s.records import sandbox
 
@@ -836,7 +850,7 @@ def memory_records(
     describe = comm != "containerd" and (
         "Event" in kinds
         or bool(STORAGE_SCHEMAS.keys() & kinds)
-        or (pod_dns and "Pod" in kinds)
+        or ((pod_dns or pod_security) and "Pod" in kinds)
     )
     if not marks:
         return

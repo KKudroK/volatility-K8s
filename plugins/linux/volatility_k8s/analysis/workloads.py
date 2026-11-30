@@ -118,18 +118,24 @@ class MetadataInputs:
     def for_items(cls, items):
         kinds = set()
         dns_report = items == {"dns_service_discovery"}
+        security = "process_security_context" in items
         if items & {"volume_mapping", "storage_access", "file_recovery"}:
             kinds.update(("Pod", "PersistentVolume", "PersistentVolumeClaim"))
-        if items in (
-            {"process_lineage"},
-            {"namespace_isolation"},
-            {"process_security_context"},
-            {"socket_connections"},
-        ) or items & {
-            "workload_attribution",
-            "pod_details",
-            "pod_network_topology",
-        }:
+        if (
+            items
+            in (
+                {"process_lineage"},
+                {"namespace_isolation"},
+                {"socket_connections"},
+            )
+            or security
+            or items
+            & {
+                "workload_attribution",
+                "pod_details",
+                "pod_network_topology",
+            }
+        ):
             kinds.add("Pod")
         if items == {"pod_details"}:
             kinds.add("Event")
@@ -147,8 +153,7 @@ class MetadataInputs:
             kinds.update(("Pod", "EndpointSlice"))
         return cls(
             frozenset(kinds),
-            "process_security_context" in items
-            and items != {"process_security_context"},
+            security,
             "pod_details" in items,
             "workload_attribution" in items,
             items in ({"volume_mapping"}, {"storage_access"}, {"file_recovery"}),
@@ -161,9 +166,9 @@ class MetadataInputs:
         return self.security or "Pod" in self.kinds
 
     def matches_file(self, path):
-        if self.topology_report and (
-            sandbox.CRIO_FILE.search(path) or sandbox.CACHE_FILE.search(path)
-        ):
+        if self.topology_report and sandbox.CACHE_FILE.search(path):
+            return True
+        if (self.topology_report or self.security) and sandbox.CRIO_FILE.search(path):
             return True
         if path.endswith(SQLITE_SUFFIXES):
             return bool(self.kinds)
@@ -727,9 +732,11 @@ class Metadata:
                     comm.text_value,
                 )
 
-    def rows(self, index, items=None):
+    def rows(self, index, items=None, *, include_security=True):
         details = items is None or "pod_details" in items
-        security = items is None or "process_security_context" in items
+        security = include_security and (
+            items is None or "process_security_context" in items
+        )
         if not (details or security):
             return
         if details:
@@ -779,7 +786,7 @@ class Metadata:
                     r.pid,
                 )
             if security:
-                declared, config_loc = self.declarations.get(cid, ({}, None))
+                declared, config_loc = self.declarations.get((uid, cid), ({}, None))
                 for key, value in declared.items():
                     yield evidence(
                         uid,
@@ -890,7 +897,6 @@ def kine_resources(files, resources, seen, kinds=kubernetes.KINDS):
         obj = kubernetes.decode_envelope(data) if data else None
         if (
             not obj
-            and ("Event" in kinds or kubernetes.STORAGE_SCHEMAS.keys() & kinds)
             and data
             and len(data) <= kubernetes.LIMIT
             and data.lstrip().startswith(b"{")
@@ -926,6 +932,7 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
         if r.owner.status == "workload" or r.owner.pod_path:
             pod_uids.add(r.owner.uid)
     runtime = defaultdict(dict)
+    declarations = defaultdict(list)
     resources, seen = [], set()
     dbs, cni = defaultdict(dict), defaultdict(list)
     active_cids = set().union(*active.values())
@@ -956,28 +963,41 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
                 if sid in active_cids and (fact := sandbox.cni_cache(raw, sid, path)):
                     cni[sid].append(fact)
                 continue
-            if inputs.topology_report and (match := sandbox.CRIO_FILE.search(path)):
-                ident, fact = sandbox.crio_oci(json.loads(raw), match[1])
-                if ident and ident[1] in active.get(ident[0], ()):
-                    add_identity(runtime, ident, "CRI-O OCI config.json", loc)
-                    result.sandboxes[ident[0], ident[2]].append(fact)
-                continue
             data = json.loads(raw)
-            cid, suffix = RUNTIME_FILE.search(path).groups()
-            if suffix == "status":
-                state = containerd.status(data)
-                if state:
-                    result.statuses[cid] = state, loc
+            source = "OCI config.json"
+            if match := sandbox.CRIO_FILE.search(path):
+                cid = match[1]
+                source = "CRI-O OCI config.json"
+                ident, fact = sandbox.crio_oci(
+                    data, cid, network=inputs.topology_report
+                )
+                if ident and cid not in active.get(ident[0], ()):
+                    continue
+                if ident and fact is not None:
+                    result.sandboxes[ident[0], cid].append(fact)
+                if not ident and inputs.security:
+                    ident = sandbox.crio_container_oci(data, cid)
             else:
-                obj = containerd.oci(data, cid)
-                add_identity(runtime, obj, "OCI config.json", loc)
-                if obj and inputs.security:
-                    declared = containerd.declared_security(data)
-                    if declared:
-                        result.declarations[cid] = declared, loc
+                cid, suffix = RUNTIME_FILE.search(path).groups()
+                if suffix == "status":
+                    state = containerd.status(data)
+                    if state:
+                        result.statuses[cid] = state, loc
+                    continue
+                ident = containerd.oci(data, cid)
+            add_identity(runtime, ident, source, loc)
+            if (
+                ident
+                and inputs.security
+                and cid != ident[2]
+                and cid in active.get(ident[0], ())
+            ):
+                declared = containerd.declared_security(data)
+                if declared:
+                    declarations[ident[0], cid].append((declared, loc))
         except kubernetes.ERRORS:
             continue
-    need_runtime = "Pod" in inputs.kinds or bool(result.declarations)
+    need_runtime = "Pod" in inputs.kinds or bool(declarations)
     if not inputs.kinds and not need_runtime:
         return result
     for files in dbs.values():
@@ -1013,6 +1033,7 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
                 inputs.kinds,
                 **({"sandbox_network": True} if inputs.topology_report else {}),
                 **({"pod_dns": True} if inputs.dns_report else {}),
+                **({"pod_security": True} if inputs.security else {}),
             ):
                 loc = f"{comm} PID {r.pid}, process VA {pos:#x}"
                 if kind == "cri":
@@ -1042,6 +1063,23 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
         except kubernetes.ERRORS:
             continue
     resolve_identities(result, runtime, active)
+    for key, candidates in declarations.items():
+        identities = runtime[key]
+        names = {ident[5] for ident in identities if ident[5]}
+        if len({ident[2:5] for ident in identities}) != 1 or len(names) > 1:
+            continue
+        values = defaultdict(set)
+        for fields, _ in candidates:
+            for name, value in fields.items():
+                values[name].add(value)
+        result.declarations[key] = (
+            {
+                field: next(iter(options))
+                for field, options in values.items()
+                if len(options) == 1
+            },
+            candidates[0][1],
+        )
     if inputs.topology_report:
         for (uid, cid), entry in result.attempts.items():
             sid = entry[0][2]
@@ -1057,6 +1095,7 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
             inputs.pod_list,
             inspect_pod=inputs.volume_report
             or inputs.dns_report
+            or inputs.security
             or "Event" in inputs.kinds,
         ):
             location = f"kubelet PID {pid}, " + obj.pop("_location")

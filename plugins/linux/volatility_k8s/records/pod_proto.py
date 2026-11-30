@@ -126,12 +126,20 @@ MOUNT = {
     7: "recursiveReadOnly",
 }
 RESOURCES = {1: ("limits", "quantityMap"), 2: ("requests", "quantityMap")}
+CAPABILITY_NAMES = [str]
+CAPABILITIES = {1: ("add", CAPABILITY_NAMES), 2: ("drop", CAPABILITY_NAMES)}
+SECCOMP_PROFILE = {1: "type", 2: "localhostProfile"}
 SECURITY = {
-    1: ("capabilities", {1: ("add", [str]), 2: ("drop", [str])}),
+    1: ("capabilities", CAPABILITIES),
     4: ("runAsUser", "int64"),
     7: ("allowPrivilegeEscalation", bool),
     8: ("runAsGroup", "int64"),
-    11: ("seccompProfile", {1: "type", 2: "localhostProfile"}),
+    11: ("seccompProfile", SECCOMP_PROFILE),
+}
+POD_SECURITY = {
+    2: ("runAsUser", "int64"),
+    6: ("runAsGroup", "int64"),
+    10: ("seccompProfile", SECCOMP_PROFILE),
 }
 CONTAINER = {
     1: "name",
@@ -493,6 +501,7 @@ SPEC = {
     8: "serviceAccountName",
     10: "nodeName",
     11: ("hostNetwork", bool),
+    14: ("securityContext", POD_SECURITY),
     20: ("initContainers", [CONTAINER]),
     22: ("tolerations", [TOLERATION]),
     24: "priorityClassName",
