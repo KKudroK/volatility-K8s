@@ -6,6 +6,7 @@ from itertools import chain
 from dataclasses import dataclass, field
 from typing import NamedTuple, Optional
 
+from volatility3.framework import exceptions, objects
 from volatility3.framework.symbols import linux
 from volatility3.plugins.linux.volatility_k8s import kernel
 
@@ -99,13 +100,65 @@ def files_for_task(context, table, task, fd_cache):
     yield from fd_cache[key].entries_for(count)
 
 
+def file_path(task, file_ptr):
+    # Adapted from Volatility 3 v2.28.2 framework/symbols/linux/__init__.py,
+    # LinuxUtilities.path_for_file(files_only=True) and do_get_path(). A
+    # damaged parent chain can revisit the same dentry on the same mount.
+    try:
+        dentry = file_ptr.get_dentry()
+        dentry.is_root()
+    except exceptions.InvalidAddressException:
+        return ""
+    if not dentry:
+        return ""
+    root = task.fs.get_root_dentry()
+    root_mnt = task.fs.get_root_mnt()
+    if not (root and root.is_readable() and root_mnt and root_mnt.is_readable()):
+        return ""
+    mnt = file_ptr.get_vfsmnt()
+    if isinstance(mnt, objects.Pointer) and not (mnt and mnt.is_readable()):
+        return ""
+
+    inode = dentry.d_inode
+    parts, seen = [], set()
+    smeared = False
+    while (
+        dentry
+        and dentry.is_readable()
+        and (dentry != root or not mnt.is_equal(root_mnt))
+    ):
+        mount_address = int(mnt) if isinstance(mnt, objects.Pointer) else mnt.vol.offset
+        pair = (mount_address, int(dentry))
+        if pair in seen:
+            raise ValueError(
+                f"Cycle in file path at mount {mount_address:#x}, dentry {int(dentry):#x}"
+            )
+        seen.add(pair)
+        mount_root = mnt.get_mnt_root()
+        if dentry == mount_root or dentry.is_root():
+            if dentry != mount_root or not mnt.has_parent():
+                break
+            dentry = mnt.get_dentry_parent()
+            mnt = mnt.get_vfsmnt_parent()
+            continue
+        name = dentry.d_name.name_as_str()
+        smeared |= not name
+        parts.append(name.strip("/"))
+        dentry = dentry.d_parent
+
+    path = "/" + "/".join(reversed(parts))
+    if smeared:
+        return f"{linux.LinuxUtilities.smear} {path}"
+    if inode and inode.is_readable() and inode.is_valid() and inode.i_nlink == 0:
+        return f" {path} {linux.LinuxUtilities.deleted}"
+    return path
+
+
 def descriptors(context, table, task, fd_cache):
     for number, file_ptr in files_for_task(context, table, task, fd_cache):
         path_error = ""
         try:
-            path = linux.LinuxUtilities.path_for_file(
-                context, task, file_ptr, files_only=True
-            )
+            path = file_path(task, file_ptr)
         except kernel.READ_ERRORS as exc:
             path, path_error = "", kernel.failure_reason(exc)
         inode = None
