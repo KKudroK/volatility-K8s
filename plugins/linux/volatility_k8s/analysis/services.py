@@ -302,6 +302,7 @@ def translation_value(entry, protocol):
         "conntrack_netns_inum": entry.get("netns_inum"),
         "zone": entry["zone"],
         "conntrack_status": entry["status"],
+        "conntrack_state": entry.get("tcp_state"),
         "protocol": protocol,
     }
     for side in ("original", "reply"):
@@ -315,11 +316,11 @@ def translation_value(entry, protocol):
     return value
 
 
-def translation_row(entry, protocol, reason, limitation):
+def translation_row(entry, protocol, reason, limitation, **facts):
     return workloads.evidence(
         renderers.NotApplicableValue(),
         "conntrack_translation",
-        json.dumps(translation_value(entry, protocol), sort_keys=True),
+        json.dumps(translation_value(entry, protocol) | facts, sort_keys=True),
         CONNTRACK_SOURCE,
         f"nf_conn VA {entry['address']:#x}",
         status="partial" if limitation else "observed",
@@ -477,6 +478,33 @@ def traffic_rows(
             yield translation_row(
                 entry, key[1], SOCKET_NAMESPACE_UNAVAILABLE, limitation
             )
+
+    for key, entries in by_original.items():
+        _, protocol, _, _, remote, port = key
+        matches = ports.get((remote, port, protocol), ())
+        if (
+            len(matches) != 1
+            or host is None
+            or any(scoped_sockets(key, inventory, host, host, links))
+        ):
+            continue
+        for entry in entries:
+            if (
+                entry.get("netns_address") == host
+                and entry.get("zone") == 0
+                and has_destination_translation(entry)
+                and not unexplained_reply_destination(entry)
+            ):
+                service = matches[0]
+                assessed_services.add((service["uid"], port, protocol))
+                yield translation_row(
+                    entry,
+                    protocol,
+                    "No matching socket owner",
+                    limitation,
+                    service=service,
+                    conntrack_only=True,
+                )
 
     unassessed = set()
     for candidate in candidates:

@@ -16,7 +16,7 @@ OPTION_FIELDS = {
 }
 
 
-def split_btf_fields(module, table, members=MEMBERS, *, partial=False):
+def split_btf_fields(module, table, members=MEMBERS, *, partial=False, bitfields=False):
     # Linux kernel/bpf/btf.c btf_type_by_id and btf_str_by_offset. Read the
     # kernel's decoded type index and its base/module string tables via the ISF.
     layer = module.context.layers[module.layer_name]
@@ -60,17 +60,22 @@ def split_btf_fields(module, table, members=MEMBERS, *, partial=False):
         for m in entries:
             key = name(int(m.name_off))
             bits = int(m.offset)
-            if key in members[struct] and bits % 8 == 0 and bits < 1 << 24:
+            width = bits >> 24 if int(typ.info) >> 31 else 0
+            if bitfields and width and key in members[struct]:
+                offsets[key] = (bits & 0xFFFFFF, width)
+            elif key in members[struct] and bits % 8 == 0 and bits < 1 << 24:
                 offsets[key] = bits // 8
         if partial or set(offsets) == set(members[struct]):
             fields[struct] = offsets
     return fields if partial or fields.keys() == members.keys() else {}
 
 
-def layout(module, module_name="overlay", members=MEMBERS, *, partial=False):
+def layout(
+    module, module_name="overlay", members=MEMBERS, *, partial=False, bitfields=False
+):
     try:
         if all(module.has_type(t) for t in members):
-            return {
+            result = {
                 t: {
                     k: module.get_type(t).relative_child_offset(k)
                     for k in fields
@@ -78,11 +83,23 @@ def layout(module, module_name="overlay", members=MEMBERS, *, partial=False):
                 }
                 for t, fields in members.items()
             }
+            if bitfields:
+                for typename, offsets in result.items():
+                    for key, offset in offsets.items():
+                        field = module.get_type(typename).child_template(key).vol
+                        if "start_bit" in field:
+                            offsets[key] = (
+                                offset * 8 + field.start_bit,
+                                field.end_bit - field.start_bit,
+                            )
+            return result
         if module.has_symbol("btf_modules"):
             head = module.object_from_symbol("btf_modules").cast("list_head")
             for entry in head.to_list(module.symbol_table_name + "!btf_module", "list"):
                 if utility.array_to_string(entry.module.name) == module_name:
-                    return split_btf_fields(module, entry.btf, members, partial=partial)
+                    return split_btf_fields(
+                        module, entry.btf, members, partial=partial, bitfields=bitfields
+                    )
     except (*kernel.READ_ERRORS, UnicodeError, KeyError):
         pass
     return {}
