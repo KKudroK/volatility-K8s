@@ -77,7 +77,7 @@ def artifact_groups(found, mounts_by_task, labels):
         path = info.get("path") or MISSING
         inode = (result["superblock"], result["inode_va"]) if result else None
         layer = recovery.OVERLAY_LAYERS.get(info["origin"])
-        if layer is None and mounted and mounted.volume != "-":
+        if layer is None and mounted and mounted.hosts:
             layer = mounted.kind
         if layer is None:
             layer = "Filesystem mount" if mounted else MISSING
@@ -109,7 +109,7 @@ def artifact_details(path, cid, name, mounted, layer, deleted, group):
         ("Container", group["container"]),
         ("Container ID", cid),
         ("Mount Point", mounted.path if mounted else MISSING),
-        ("Volume", mounted.volume if mounted else "-"),
+        ("Volume", mounted.display_volume if mounted else "-"),
         ("Storage Layer", layer),
         ("Path Scope", ", ".join(sorted(group["scopes"]))),
         ("Deleted", "YES" if deleted else "NO" if deleted is False else MISSING),
@@ -160,7 +160,7 @@ def artifact_details(path, cid, name, mounted, layer, deleted, group):
 def volume_file_members(groups):
     by_inode = defaultdict(set)
     for (_, _, inode, mount, _, _), group in groups.items():
-        if inode and mount and mount.volume != "-":
+        if inode and mount and mount.hosts:
             by_inode[mount.volume, inode].add((group["container"], mount.path))
     return by_inode
 
@@ -169,7 +169,7 @@ def artifact_attribution(
     path, cid, mounted, layer, name, group, members, container_roots
 ):
     yield output.printable(path)
-    if mounted and mounted.volume != "-":
+    if mounted and mounted.hosts:
         yield f" └── Volume: {mounted.volume}"
         yield f"     └── Pod: {name}"
         members = sorted(members or [(group["container"], mounted.path)])
