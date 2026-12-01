@@ -168,7 +168,7 @@ class MetadataInputs:
     def matches_file(self, path):
         if self.topology_report and sandbox.CACHE_FILE.search(path):
             return True
-        if (self.topology_report or self.security) and sandbox.CRIO_FILE.search(path):
+        if self.runtime and sandbox.CRIO_FILE.search(path):
             return True
         if path.endswith(SQLITE_SUFFIXES):
             return bool(self.kinds)
@@ -847,6 +847,11 @@ def add_identity(identities, ident, source, location):
 
 
 def resolve_identities(result, candidates, active):
+    def is_anchored(uid, cid, ident, source):
+        return ident[2] in active[uid] or (
+            source == "CRI-O OCI config.json" and cid in active[uid]
+        )
+
     pod_names = defaultdict(set)
     for (uid, cid), records in candidates.items():
         if uid not in active:
@@ -862,14 +867,20 @@ def resolve_identities(result, candidates, active):
         elif len(sandbox_ids) == 1:
             result.runtime_sandbox_ids.add((uid, next(iter(sandbox_ids))))
         if cid in active[uid]:
-            pod_names[uid].update((v[3], v[4]) for v in records if v[2] in active[uid])
+            pod_names[uid].update(
+                (v[3], v[4])
+                for v, (source, _) in records.items()
+                if is_anchored(uid, cid, v, source)
+            )
     for uid, names in pod_names.items():
         if len(names) == 1:
             result.names[uid] = next(iter(names))
     for (uid, cid), records in candidates.items():
         if uid not in result.names:
             continue
-        anchored = [v for v in records if v[2] in active.get(uid, ())]
+        anchored = [
+            v for v, (source, _) in records.items() if is_anchored(uid, cid, v, source)
+        ]
         if not anchored or len({v[2:5] for v in anchored}) != 1:
             continue
         names = {v[5] for v in anchored if v[5]}
@@ -985,12 +996,12 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
                 ident, fact = sandbox.crio_oci(
                     data, cid, network=inputs.topology_report
                 )
+                if not ident:
+                    ident = sandbox.crio_container_oci(data, cid)
                 if ident and cid not in active.get(ident[0], ()):
                     continue
                 if ident and fact is not None:
                     result.sandboxes[ident[0], cid].append(fact)
-                if not ident and inputs.security:
-                    ident = sandbox.crio_container_oci(data, cid)
             else:
                 cid, suffix = RUNTIME_FILE.search(path).groups()
                 if suffix == "status":
