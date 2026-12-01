@@ -659,6 +659,7 @@ class Metadata:
     attempts: dict = field(default_factory=dict)
     sandboxes: dict = field(default_factory=lambda: defaultdict(list))
     statuses: dict = field(default_factory=dict)
+    images: dict = field(default_factory=lambda: defaultdict(list))
     declarations: dict = field(default_factory=dict)
     observations: dict = field(default_factory=lambda: defaultdict(list))
     events: list = field(default_factory=list)
@@ -981,17 +982,29 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
                     base = path[:-4] if wal else path
                     dbs[int(inode.i_sb), base]["wal" if wal else "db"] = raw, loc
                 continue
-            if raw is None:
-                continue
             if inputs.topology_report and (match := sandbox.CACHE_FILE.search(path)):
                 sid = match[1]
-                if sid in active_cids and (fact := sandbox.cni_cache(raw, sid, path)):
+                if (
+                    raw
+                    and sid in active_cids
+                    and (fact := sandbox.cni_cache(raw, sid, path))
+                ):
                     cni[sid].append(fact)
                 continue
-            data = json.loads(raw)
+            if raw is None:
+                if not inputs.statuses or not path.endswith("/config.json"):
+                    continue
+                attrs = containerd.cached_annotations(file.ranges)
+                if not attrs:
+                    continue
+                data = {"annotations": attrs}
+                loc += ", annotations in resident file prefix"
+            else:
+                data = json.loads(raw)
             source = "OCI config.json"
-            if match := sandbox.CRIO_FILE.search(path):
-                cid = match[1]
+            crio = sandbox.CRIO_FILE.search(path)
+            if crio:
+                cid = crio[1]
                 source = "CRI-O OCI config.json"
                 ident, fact = sandbox.crio_oci(
                     data, cid, network=inputs.topology_report
@@ -1010,6 +1023,20 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
                         result.statuses[cid] = state, loc
                     continue
                 ident = containerd.oci(data, cid)
+            if (
+                inputs.statuses
+                and ident
+                and ident[1] != ident[2]
+                and cid in active.get(ident[0], ())
+            ):
+                image = containerd.oci_image(data["annotations"], crio)
+                if image:
+                    value, key = image
+                    result.images[ident[0], cid].append(
+                        (value, f"{source}, {key}, {loc}")
+                    )
+            if raw is None:
+                continue
             add_identity(runtime, ident, source, loc)
             if (
                 ident
