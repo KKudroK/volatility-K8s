@@ -119,8 +119,20 @@ def observed_mounts(metadata, records, uid, namespace, observed, labels):
     for name, decl in declarations.items():
         kind, source = volumes.source_of(decl)
         if kind == "persistentVolumeClaim":
-            _, pv, confirmed = volumes.claim_resources(
-                metadata, namespace, source.get("claimName")
+            observations = [
+                (mp, data)
+                for key, mp in mount_specs.items()
+                if mp.get("name") == name
+                for data in raw.get(key, ())
+            ]
+            _, pv, confirmed = volumes.mounted_claim_resources(
+                metadata,
+                namespace,
+                source.get("claimName"),
+                uid,
+                name,
+                source,
+                observations,
             )
             claims[name] = pv, confirmed
 
