@@ -219,7 +219,9 @@ def has_destination_translation(entry):
     return (
         tuple_key(entry, "reply") is not None
         and isinstance(status, int)
-        and bool(status & conntrack.IPS_DST_NAT)
+        and (
+            bool(status & conntrack.IPS_DST_NAT) or entry.get("ipvs_destination", False)
+        )
         and reply[:2] != entry["original"][2:]
     )
 
@@ -305,6 +307,8 @@ def translation_value(entry, protocol):
         "conntrack_state": entry.get("tcp_state"),
         "protocol": protocol,
     }
+    if entry.get("ipvs_destination"):
+        value["ipvs_destination"] = True
     for side in ("original", "reply"):
         src, sport, dst, dport = entry[side]
         value[side] = {

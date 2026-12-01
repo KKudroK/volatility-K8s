@@ -11,6 +11,7 @@ from volatility3.plugins.linux.volatility_k8s import kernel
 from volatility3.plugins.linux.volatility_k8s.analysis import dns, services, workloads
 from volatility3.plugins.linux.volatility_k8s.kernel import (
     conntrack,
+    dataplane,
     networking,
     sockets,
 )
@@ -600,6 +601,94 @@ def collect_topology(context, module, index):
         )
 
 
+NODEPORT_TYPES = {"NodePort", "LoadBalancer"}
+
+
+def valid_ip(value):
+    try:
+        ip = canonical_address(value)
+    except ValueError:
+        return None
+    if not (ip.is_unspecified or ip.is_multicast or ip.is_link_local):
+        return ip
+
+
+def frontends(metadata, net, assigned):
+    """Index declared frontend addresses with independently observed node IPs."""
+    index = services.port_index(metadata)
+    sources = {
+        (*key, service["uid"]): "ClusterIP"
+        for key, values in index.items()
+        for service in values
+    }
+    host_ips = {
+        ip
+        for ip, namespaces in assigned.items()
+        if net.host_netns is not None
+        and namespaces == {net.host_netns}
+        and not (
+            ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast
+        )
+    }
+    for resource in metadata.services:
+        value = services.identity(resource)
+        spec = resource.get("spec", {})
+        declared_ips = {
+            v: "ExternalIP"
+            for raw in spec.get("externalIPs", ())
+            if (v := valid_ip(raw)) is not None
+        }
+        for ingress in (
+            resource.get("status", {}).get("loadBalancer", {}).get("ingress", ())
+        ):
+            # Proxy-mode load balancers may deliver traffic to another frontend.
+            if ingress.get("ipMode") in (None, "", "VIP") and (
+                vip := valid_ip(ingress.get("ip"))
+            ):
+                declared_ips.setdefault(vip, "LoadBalancer IP")
+        for port in spec.get("ports", ()):
+            proto, number = port.get("protocol") or "TCP", port.get("port")
+            if not services.valid_port(number):
+                continue
+            addresses = [
+                (ip, number, exposure) for ip, exposure in declared_ips.items()
+            ]
+            if spec.get("type") in NODEPORT_TYPES and services.valid_port(
+                port.get("nodePort")
+            ):
+                addresses.extend((ip, port["nodePort"], "NodePort") for ip in host_ips)
+            for ip, candidate_port, exposure in addresses:
+                key = ip, candidate_port, proto
+                if value not in index[key]:
+                    index[key].append(value)
+                sources.setdefault((*key, value["uid"]), exposure)
+    return index, sources
+
+
+def collect_service_connections(context, module, topology, ports):
+    rules, _ = dataplane.collect(context, module, topology.host_netns, ports)
+    try:
+        entries, limitation = conntrack.collect(context, module)
+    except kernel.READ_ERRORS as exc:
+        return [], kernel.failure_reason(exc), rules
+    destinations = {(r.frontend, r.destination) for r in rules if r.destination}
+    for entry in entries:
+        original = services.tuple_key(entry, "original")
+        reply = services.tuple_key(entry, "reply")
+        if (
+            original
+            and reply
+            and entry.get("netns_address") == topology.host_netns
+            and entry.get("zone") == 0
+            and topology.host_netns is not None
+        ):
+            frontend = original[4], original[5], original[1]
+            destination = str(reply[2]), reply[3]
+            if (frontend, destination) in destinations:
+                entry["ipvs_destination"] = True
+    return entries, limitation, rules
+
+
 def rows(context, module, index, files, metadata, items=None, *, dns_components=None):
     items = ITEMS if items is None else ITEMS.intersection(items)
     needs_addresses = SOCKETS in items or services.ITEM in items
@@ -628,10 +717,16 @@ def rows(context, module, index, files, metadata, items=None, *, dns_components=
             yield from dns_components(context, index, metadata, inventory)
         yield from dns.rows(context, index, metadata, dns_servers)
     if services.ITEM in items:
-        try:
-            tracked, limitation = conntrack.collect(context, module)
-        except kernel.READ_ERRORS as exc:
-            tracked, limitation = [], kernel.failure_reason(exc)
+        ports, _ = frontends(metadata, topology, assigned)
+        tracked, limitation, _ = collect_service_connections(
+            context, module, topology, ports
+        )
         yield from services.traffic_rows(
-            metadata, inventory, topology, tracked, limitation, assigned=assigned
+            metadata,
+            inventory,
+            topology,
+            tracked,
+            limitation,
+            assigned=assigned,
+            exposure_index=ports,
         )

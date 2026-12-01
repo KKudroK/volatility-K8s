@@ -16,73 +16,14 @@ from volatility3.plugins.linux.volatility_k8s.analysis import (
     volumes,
     workloads,
 )
-from volatility3.plugins.linux.volatility_k8s.kernel import conntrack, dataplane, tasks
+from volatility3.plugins.linux.volatility_k8s.kernel import conntrack, tasks
+from volatility3.plugins.linux.volatility_k8s.kernel import dataplane as dataplane
 from volatility3.plugins.linux.volatility_k8s.records import kubernetes
 
 MISSING = "NOT RECOVERED"
 MODES = {"iptables", "nftables", "ipvs"}
-NODEPORT_TYPES = {"NodePort", "LoadBalancer"}
-
-
-def valid_ip(value):
-    try:
-        ip = network.canonical_address(value)
-    except ValueError:
-        return None
-    if not (ip.is_unspecified or ip.is_multicast or ip.is_link_local):
-        return ip
-
-
-def frontends(metadata, net, assigned):
-    """Index declared frontend addresses with independently observed node IPs."""
-    index = services.port_index(metadata)
-    sources = {
-        (*key, service["uid"]): "ClusterIP"
-        for key, values in index.items()
-        for service in values
-    }
-    host_ips = {
-        ip
-        for ip, namespaces in assigned.items()
-        if net.host_netns is not None
-        and namespaces == {net.host_netns}
-        and not (
-            ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast
-        )
-    }
-    for resource in metadata.services:
-        value = services.identity(resource)
-        spec = resource.get("spec", {})
-        declared_ips = {
-            v: "ExternalIP"
-            for raw in spec.get("externalIPs", ())
-            if (v := valid_ip(raw)) is not None
-        }
-        for ingress in (
-            resource.get("status", {}).get("loadBalancer", {}).get("ingress", ())
-        ):
-            # Proxy-mode load balancers may deliver traffic to another frontend.
-            if ingress.get("ipMode") in (None, "", "VIP") and (
-                vip := valid_ip(ingress.get("ip"))
-            ):
-                declared_ips.setdefault(vip, "LoadBalancer IP")
-        for port in spec.get("ports", ()):
-            proto, number = port.get("protocol") or "TCP", port.get("port")
-            if not services.valid_port(number):
-                continue
-            addresses = [
-                (ip, number, exposure) for ip, exposure in declared_ips.items()
-            ]
-            if spec.get("type") in NODEPORT_TYPES and services.valid_port(
-                port.get("nodePort")
-            ):
-                addresses.extend((ip, port["nodePort"], "NodePort") for ip in host_ips)
-            for ip, candidate_port, exposure in addresses:
-                key = ip, candidate_port, proto
-                if value not in index[key]:
-                    index[key].append(value)
-                sources.setdefault((*key, value["uid"]), exposure)
-    return index, sources
+frontends = network.frontends
+valid_ip = network.valid_ip
 
 
 def proxy_config(raw):
@@ -219,7 +160,9 @@ def nat_changes(value):
         ("SNAT", conntrack.IPS_SRC_NAT, "src", "dst"),
     ):
         before, after = endpoint(original, left), endpoint(reply, right)
-        if bits & bit and before != after:
+        if (
+            bits & bit or (name == "DNAT" and value.get("ipvs_destination"))
+        ) and before != after:
             changes[name] = before, after
     return changes
 
@@ -737,10 +680,9 @@ def reports(context, module, index, files, catalog, metadata, pod):
     inventory = network.collect_sockets(context, module, index, files)
     ports, exposure = frontends(metadata, net, assigned)
     network.enrich_sockets(index, net, metadata, inventory, assigned, ports)
-    try:
-        tracked, limitation = conntrack.collect(context, module)
-    except kernel.READ_ERRORS as exc:
-        tracked, limitation = [], kernel.failure_reason(exc)
+    tracked, limitation, rules = network.collect_service_connections(
+        context, module, net, ports
+    )
     by_service = defaultdict(list)
     for candidate in all_candidates:
         if (service := candidate["service"]) is not None:
@@ -813,7 +755,6 @@ def reports(context, module, index, files, catalog, metadata, pod):
         or c in scoped_candidates
     ]
     modes = set(proxy_modes(context, index, catalog, net))
-    rules, _ = dataplane.collect(context, module, net.host_netns, ports)
     matched_rules = service_rules(metadata.services, ports, rules)
     paths, graph, details, relation = flow_details(flows, pods)
     lines = []

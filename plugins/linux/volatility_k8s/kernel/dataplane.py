@@ -52,6 +52,7 @@ class Evidence(NamedTuple):
     chain: Optional[str] = None
     frontend: Optional[tuple] = None
     service_port_name: Optional[str] = None
+    destination: Optional[tuple] = None
 
 
 def iptables_chain(name):
@@ -401,6 +402,7 @@ def virtual_servers(reader, net, frontends):
                             f"{target[0]} port {target[1]}, ip_vs_dest VA {dp:#x}, virtual service VA {ptr:#x}",
                             "ipvs",
                             frontend=frontend,
+                            destination=target,
                         )
 
 
