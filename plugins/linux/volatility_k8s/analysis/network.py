@@ -600,7 +600,7 @@ def collect_topology(context, module, index):
         )
 
 
-def rows(context, module, index, files, metadata, items=None):
+def rows(context, module, index, files, metadata, items=None, *, dns_components=None):
     items = ITEMS if items is None else ITEMS.intersection(items)
     needs_addresses = SOCKETS in items or services.ITEM in items
     if TOPOLOGY in items or needs_addresses:
@@ -624,6 +624,8 @@ def rows(context, module, index, files, metadata, items=None):
             if socket.get("local_port") == 53
             and socket.get("protocol") in {"TCP", "UDP"}
         }
+        if dns_components:
+            yield from dns_components(context, index, metadata, inventory)
         yield from dns.rows(context, index, metadata, dns_servers)
     if services.ITEM in items:
         try:

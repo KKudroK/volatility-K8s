@@ -252,7 +252,15 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
             )
             return
         if items & network.ITEMS:
-            yield from network.rows(self.context, kernel, index, files, metadata, items)
+            yield from network.rows(
+                self.context,
+                kernel,
+                index,
+                files,
+                metadata,
+                items,
+                dns_components=dns_report.component_rows,
+            )
         if single == "storage_access":
             observed = storage.Observations(
                 index, catalog, metadata, files, access_report=True

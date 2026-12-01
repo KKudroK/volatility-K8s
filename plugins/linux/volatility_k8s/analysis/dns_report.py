@@ -1,5 +1,6 @@
 """Render standalone DNS and Service discovery from resident evidence."""
 
+import json
 from collections import defaultdict
 from ipaddress import ip_address
 from pathlib import PurePosixPath
@@ -272,7 +273,7 @@ def kube_dns_service_link(context, task):
         pass
 
 
-def component_lines(
+def component_values(
     index, components, pods, inventory, metadata, candidates, *, context=None
 ):
     listeners = defaultdict(set)
@@ -325,7 +326,6 @@ def component_lines(
         ):
             declarations.append((resource, spec.get("selector") or {}))
 
-    lines = []
     for addr, (name, executable, _) in components.items():
         record = index[addr]
         uid = owner_uid(record)
@@ -381,20 +381,67 @@ def component_lines(
         ):
             if host := kube_dns_service_link(context, record.task):
                 served.add(host)
+        yield (
+            addr,
+            {
+                "component": name,
+                "pod_uid": uid,
+                "namespace": ns,
+                "pid": record.pid,
+                "executable": executable,
+                "listeners": sorted(listeners[addr]),
+                "service_addresses": sorted(served),
+            },
+        )
+
+
+def component_lines(
+    index, components, pods, inventory, metadata, candidates, *, context=None
+):
+    lines = []
+    for _, observed in component_values(
+        index, components, pods, inventory, metadata, candidates, context=context
+    ):
         lines.extend(
             (
-                field("Component", name),
-                field("Pod", pod_name(pods, uid)),
-                field("Pod UID", uid),
-                field("Namespace", ns),
-                field("Process PID", record.pid),
-                field("Executable", executable),
-                field("DNS Listeners", listed(sorted(listeners[addr]))),
-                field("DNS Service", listed(sorted(served))),
+                field("Component", observed["component"]),
+                field("Pod", pod_name(pods, observed["pod_uid"])),
+                field("Pod UID", observed["pod_uid"]),
+                field("Namespace", observed["namespace"]),
+                field("Process PID", observed["pid"]),
+                field("Executable", observed["executable"]),
+                field("DNS Listeners", listed(observed["listeners"])),
+                field("DNS Service", listed(observed["service_addresses"])),
                 "",
             )
         )
     return lines
+
+
+def component_rows(context, index, metadata, inventory):
+    pods = {
+        item.pod_uid: (
+            n.text_value if isinstance(n.text_value, str) else None,
+            ns.text_value if isinstance(ns.text_value, str) else None,
+        )
+        for _, item, (n, ns) in metadata.pod_identities(index)
+    }
+    for addr, observed in component_values(
+        index,
+        recover_components(context, index),
+        pods,
+        inventory,
+        metadata,
+        list(services.candidate_values(metadata)),
+        context=context,
+    ):
+        yield index[addr].row(
+            dns.ITEM,
+            "dns_component",
+            json.dumps(observed, sort_keys=True),
+            "DNS process, socket and Kubernetes records",
+            index[addr].location,
+        )
 
 
 def component_config_lines(catalog, index, components):
