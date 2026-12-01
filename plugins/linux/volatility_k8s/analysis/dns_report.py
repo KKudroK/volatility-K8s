@@ -1,6 +1,8 @@
 """Render standalone DNS and Service discovery from resident evidence."""
 
+import json
 from collections import defaultdict
+from ipaddress import ip_address
 from pathlib import PurePosixPath
 
 from volatility3.framework import interfaces
@@ -242,7 +244,38 @@ def dns_listener(sock):
     )
 
 
-def component_lines(index, components, pods, inventory, metadata, candidates):
+def kube_dns_service_link(context, task):
+    # kubelet envvars.FromServices publishes this snapshot in the Pod's environment.
+    try:
+        layer = context.layers[task.add_process_layer()]
+        raw, error = tasks.read_argv(
+            layer, int(task.mm.env_start), int(task.mm.env_end)
+        )
+        if error or not raw.endswith(b"\0"):
+            return None
+        hosts, ports = set(), set()
+        for entry in raw.split(b"\0"):
+            key, _, value = entry.partition(b"=")
+            if key == b"KUBE_DNS_SERVICE_HOST":
+                hosts.add(ip_address(value.decode("ascii")))
+            elif key == b"KUBE_DNS_SERVICE_PORT":
+                ports.add(value)
+        if len(hosts) == 1 and ports == {b"53"}:
+            host = hosts.pop()
+            if not (
+                host.is_unspecified
+                or host.is_multicast
+                or host.is_loopback
+                or host.is_link_local
+            ):
+                return str(host)
+    except (KeyError, *kernel.READ_ERRORS):
+        pass
+
+
+def component_values(
+    index, components, pods, inventory, metadata, candidates, *, context=None
+):
     listeners = defaultdict(set)
     for _, _, holder, sock in inventory.observations:
         if dns_listener(sock) and sock.get("local_address") is not None:
@@ -265,6 +298,25 @@ def component_lines(index, components, pods, inventory, metadata, candidates):
             dns_targets[service["uid"]].add(
                 (ref.get("uid"), ref.get("namespace") or service["namespace"])
             )
+    service_uids = set()
+    linked_pods = set()
+    for item in candidates:
+        service = item.get("service_reference") or {}
+        target = item.get("target_ref") or {}
+        if (
+            service.get("uid")
+            and service.get("name") == "kube-dns"
+            and service.get("namespace") == "kube-system"
+            and item.get("backend_port") == 53
+            and item.get("protocol") in ("TCP", "UDP")
+        ):
+            service_uids.add(service["uid"])
+            if (
+                target.get("kind") == "Pod"
+                and target.get("uid")
+                and target.get("namespace") == "kube-system"
+            ):
+                linked_pods.add(target.get("uid"))
     declarations = []
     for resource in metadata.services:
         spec = resource.get("spec", {})
@@ -274,17 +326,21 @@ def component_lines(index, components, pods, inventory, metadata, candidates):
         ):
             declarations.append((resource, spec.get("selector") or {}))
 
-    lines = []
     for addr, (name, executable, _) in components.items():
         record = index[addr]
         uid = owner_uid(record)
         ns = pods.get(uid, (None, None))[1]
+        if ns is None and uid in linked_pods:
+            # The EndpointSlice targetRef supplies an explicit namespace and Pod UID.
+            ns = "kube-system"
         served = set()
         observations = workloads.latest_matches(
             [
                 (obj, obj["metadata"].get("labels"))
                 for obj in metadata.observations.get(uid, ())
-                if not obj.get("_historical") and obj["metadata"].get("namespace") == ns
+                if not obj.get("_historical")
+                and obj["metadata"].get("namespace") == ns
+                and obj["metadata"].get("labels")
             ]
         )
         for resource, selector in declarations:
@@ -294,28 +350,98 @@ def component_lines(index, components, pods, inventory, metadata, candidates):
                 or (
                     ns == service["namespace"]
                     and selector
-                    and observations
-                    and all(
+                    and any(
                         labels and all(labels.get(k) == v for k, v in selector.items())
+                        for _, labels in observations
+                    )
+                    and all(
+                        all(
+                            k not in (labels or {}) or labels[k] == v
+                            for k, v in selector.items()
+                        )
                         for _, labels in observations
                     )
                 )
             ):
                 served.update(str(ip) for ip in services.addresses(resource))
+        if (
+            not served
+            and context
+            and name in ("CoreDNS", "KubeDNS")
+            and uid
+            and ns == "kube-system"
+            and listeners[addr]
+            and uid in linked_pods
+            and len(service_uids) == 1
+            and not any(
+                r["metadata"].get("name") == "kube-dns"
+                and r["metadata"].get("namespace") == ns
+                for r in metadata.services
+            )
+        ):
+            if host := kube_dns_service_link(context, record.task):
+                served.add(host)
+        yield (
+            addr,
+            {
+                "component": name,
+                "pod_uid": uid,
+                "namespace": ns,
+                "pid": record.pid,
+                "executable": executable,
+                "listeners": sorted(listeners[addr]),
+                "service_addresses": sorted(served),
+            },
+        )
+
+
+def component_lines(
+    index, components, pods, inventory, metadata, candidates, *, context=None
+):
+    lines = []
+    for _, observed in component_values(
+        index, components, pods, inventory, metadata, candidates, context=context
+    ):
         lines.extend(
             (
-                field("Component", name),
-                field("Pod", pod_name(pods, uid)),
-                field("Pod UID", uid),
-                field("Namespace", ns),
-                field("Process PID", record.pid),
-                field("Executable", executable),
-                field("DNS Listeners", listed(sorted(listeners[addr]))),
-                field("DNS Service", listed(sorted(served))),
+                field("Component", observed["component"]),
+                field("Pod", pod_name(pods, observed["pod_uid"])),
+                field("Pod UID", observed["pod_uid"]),
+                field("Namespace", observed["namespace"]),
+                field("Process PID", observed["pid"]),
+                field("Executable", observed["executable"]),
+                field("DNS Listeners", listed(observed["listeners"])),
+                field("DNS Service", listed(observed["service_addresses"])),
                 "",
             )
         )
     return lines
+
+
+def component_rows(context, index, metadata, inventory):
+    pods = {
+        item.pod_uid: (
+            n.text_value if isinstance(n.text_value, str) else None,
+            ns.text_value if isinstance(ns.text_value, str) else None,
+        )
+        for _, item, (n, ns) in metadata.pod_identities(index)
+    }
+    for addr, observed in component_values(
+        index,
+        recover_components(context, index),
+        pods,
+        inventory,
+        metadata,
+        list(services.candidate_values(metadata)),
+        context=context,
+    ):
+        yield index[addr].row(
+            dns.ITEM,
+            "dns_component",
+            json.dumps(observed, sort_keys=True),
+            "DNS process, socket and Kubernetes records",
+            index[addr].location,
+        )
 
 
 def component_config_lines(catalog, index, components):
@@ -530,7 +656,12 @@ def wire_sections(observations):
     recovered, queries = defaultdict(set), defaultdict(set)
     for _, _, _, message in observations:
         for answer in message.answers:
-            recovered[answer.name, dns.RECORD_TYPES[answer.type], answer.address].add(
+            result = (
+                f"{answer.priority} {answer.weight} {answer.port} {answer.target}"
+                if answer.type == 33
+                else answer.address
+            )
+            recovered[answer.name, dns.RECORD_TYPES[answer.type], result].add(
                 answer.ttl
             )
         if not message.answers:
@@ -584,7 +715,15 @@ def reports(context, module, index, files, catalog, metadata, pod):
     lines = list(
         heading(
             "DNS COMPONENTS",
-            component_lines(index, components, pods, inventory, metadata, candidates),
+            component_lines(
+                index,
+                components,
+                pods,
+                inventory,
+                metadata,
+                candidates,
+                context=context,
+            ),
         )
     )
     lines += heading("DNS CONFIGURATION", config + resolver)

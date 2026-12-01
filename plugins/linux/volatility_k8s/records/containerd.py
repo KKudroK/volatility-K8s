@@ -1,5 +1,6 @@
 """Join containerd v1 CRI metadata and OCI specs using full Pod, sandbox and container IDs."""
 
+from codecs import getincrementaldecoder
 import json
 import re
 
@@ -71,6 +72,45 @@ def oci(obj, cid):
         annotation("container-name"),
         None,
     )
+
+
+def cached_annotations(ranges):
+    """Read the top-level OCI annotations object from a resident file prefix."""
+    blocks = []
+    end = 0
+    for offset, block in ranges:
+        if offset != end:
+            break
+        blocks.append(block)
+        end += len(block)
+    # Decode only complete UTF-8 before the first unavailable byte.
+    prefix = getincrementaldecoder("utf-8")().decode(b"".join(blocks)).lstrip()
+    if not prefix.startswith("{"):
+        return
+    decoder = json.JSONDecoder()
+    whitespace = re.compile(r"\s*")
+    pos = whitespace.match(prefix, 1).end()
+    while pos < len(prefix):
+        key, pos = decoder.raw_decode(prefix, pos)
+        pos = whitespace.match(prefix, pos).end()
+        if not isinstance(key, str) or prefix[pos : pos + 1] != ":":
+            return
+        pos = whitespace.match(prefix, pos + 1).end()
+        value, pos = decoder.raw_decode(prefix, pos)
+        if key == "annotations":
+            return value if isinstance(value, dict) else None
+        pos = whitespace.match(prefix, pos).end()
+        if prefix[pos : pos + 1] != ",":
+            return
+        pos = whitespace.match(prefix, pos + 1).end()
+
+
+def oci_image(attrs, crio):
+    # CRI-O pkg/annotations/internal.go; containerd internal/cri/annotations.
+    key = "io.kubernetes.cri-o.ImageName" if crio else "io.kubernetes.cri.image-name"
+    value = attrs.get(key)
+    if isinstance(value, str) and value.strip():
+        return value, key
 
 
 def status(obj):

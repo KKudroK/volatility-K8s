@@ -168,7 +168,7 @@ class MetadataInputs:
     def matches_file(self, path):
         if self.topology_report and sandbox.CACHE_FILE.search(path):
             return True
-        if (self.topology_report or self.security) and sandbox.CRIO_FILE.search(path):
+        if self.runtime and sandbox.CRIO_FILE.search(path):
             return True
         if path.endswith(SQLITE_SUFFIXES):
             return bool(self.kinds)
@@ -659,6 +659,7 @@ class Metadata:
     attempts: dict = field(default_factory=dict)
     sandboxes: dict = field(default_factory=lambda: defaultdict(list))
     statuses: dict = field(default_factory=dict)
+    images: dict = field(default_factory=lambda: defaultdict(list))
     declarations: dict = field(default_factory=dict)
     observations: dict = field(default_factory=lambda: defaultdict(list))
     events: list = field(default_factory=list)
@@ -734,6 +735,40 @@ class Metadata:
                     comm.text_value,
                 )
 
+    def image_observations(self, uid, cid):
+        matches = []
+        objects = self.observations.get(uid) or [self.pods.get(uid, {})]
+        for obj in objects:
+            if obj.get("_historical") or obj.get("metadata", {}).get("uid") != uid:
+                continue
+            spec = obj.get("spec") or obj.get("_inspection_spec") or {}
+            status = obj.get("status") or {}
+            for group, key in (
+                ("containers", "containerStatuses"),
+                ("initContainers", "initContainerStatuses"),
+                ("ephemeralContainers", "ephemeralContainerStatuses"),
+            ):
+                for current in status.get(key) or ():
+                    if full_cid(current.get("containerID")) != cid:
+                        continue
+                    containers = [
+                        c
+                        for c in spec.get(group) or ()
+                        if c.get("name") == current.get("name")
+                    ]
+                    configured = (
+                        containers[0].get("image") if len(containers) == 1 else None
+                    )
+                    image = configured or current.get("image")
+                    if isinstance(image, str) and image:
+                        matches.append((obj, image))
+        if matches:
+            return [
+                (value, obj.get("_location", "Pod record"))
+                for obj, value in latest_matches(matches)
+            ]
+        return self.images.get((uid, cid), ())
+
     def rows(self, index, items=None, *, include_security=True):
         details = items is None or "pod_details" in items
         security = include_security and (
@@ -802,6 +837,20 @@ class Metadata:
                     )
         if not details:
             return
+        for uid, cid in sorted(pids):
+            observations = self.image_observations(uid, cid)
+            if not observations:
+                continue
+            values = {value for value, _ in observations}
+            yield evidence(
+                uid,
+                "container_image",
+                next(iter(values)) if len(values) == 1 else None,
+                "Pod spec/status or OCI config.json",
+                "; ".join(location for _, location in observations),
+                cid,
+                status="observed" if len(values) == 1 else "unknown",
+            )
         for (uid, cid), (ident, src, loc) in self.attempts.items():
             _, _, sid, _, _, container, attempt = ident
             yield evidence(uid, "sandbox_id", sid, src, loc, cid)
@@ -847,6 +896,11 @@ def add_identity(identities, ident, source, location):
 
 
 def resolve_identities(result, candidates, active):
+    def is_anchored(uid, cid, ident, source):
+        return ident[2] in active[uid] or (
+            source == "CRI-O OCI config.json" and cid in active[uid]
+        )
+
     pod_names = defaultdict(set)
     for (uid, cid), records in candidates.items():
         if uid not in active:
@@ -862,14 +916,20 @@ def resolve_identities(result, candidates, active):
         elif len(sandbox_ids) == 1:
             result.runtime_sandbox_ids.add((uid, next(iter(sandbox_ids))))
         if cid in active[uid]:
-            pod_names[uid].update((v[3], v[4]) for v in records if v[2] in active[uid])
+            pod_names[uid].update(
+                (v[3], v[4])
+                for v, (source, _) in records.items()
+                if is_anchored(uid, cid, v, source)
+            )
     for uid, names in pod_names.items():
         if len(names) == 1:
             result.names[uid] = next(iter(names))
     for (uid, cid), records in candidates.items():
         if uid not in result.names:
             continue
-        anchored = [v for v in records if v[2] in active.get(uid, ())]
+        anchored = [
+            v for v, (source, _) in records.items() if is_anchored(uid, cid, v, source)
+        ]
         if not anchored or len({v[2:5] for v in anchored}) != 1:
             continue
         names = {v[5] for v in anchored if v[5]}
@@ -949,7 +1009,6 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
     declarations = defaultdict(list)
     resources, seen = [], set()
     dbs, cni = defaultdict(dict), defaultdict(list)
-    active_cids = set().union(*active.values())
     for _, inode, path in cached_files:
         if not inputs.matches_file(path):
             continue
@@ -970,27 +1029,35 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
                     base = path[:-4] if wal else path
                     dbs[int(inode.i_sb), base]["wal" if wal else "db"] = raw, loc
                 continue
-            if raw is None:
-                continue
             if inputs.topology_report and (match := sandbox.CACHE_FILE.search(path)):
                 sid = match[1]
-                if sid in active_cids and (fact := sandbox.cni_cache(raw, sid, path)):
+                if raw and (fact := sandbox.cni_cache(raw, sid, path)):
                     cni[sid].append(fact)
                 continue
-            data = json.loads(raw)
+            if raw is None:
+                if not inputs.statuses or not path.endswith("/config.json"):
+                    continue
+                attrs = containerd.cached_annotations(file.ranges)
+                if not attrs:
+                    continue
+                data = {"annotations": attrs}
+                loc += ", annotations in resident file prefix"
+            else:
+                data = json.loads(raw)
             source = "OCI config.json"
-            if match := sandbox.CRIO_FILE.search(path):
-                cid = match[1]
+            crio = sandbox.CRIO_FILE.search(path)
+            if crio:
+                cid = crio[1]
                 source = "CRI-O OCI config.json"
                 ident, fact = sandbox.crio_oci(
                     data, cid, network=inputs.topology_report
                 )
+                if not ident:
+                    ident = sandbox.crio_container_oci(data, cid)
                 if ident and cid not in active.get(ident[0], ()):
                     continue
                 if ident and fact is not None:
                     result.sandboxes[ident[0], cid].append(fact)
-                if not ident and inputs.security:
-                    ident = sandbox.crio_container_oci(data, cid)
             else:
                 cid, suffix = RUNTIME_FILE.search(path).groups()
                 if suffix == "status":
@@ -999,6 +1066,20 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
                         result.statuses[cid] = state, loc
                     continue
                 ident = containerd.oci(data, cid)
+            if (
+                inputs.statuses
+                and ident
+                and ident[1] != ident[2]
+                and cid in active.get(ident[0], ())
+            ):
+                image = containerd.oci_image(data["annotations"], crio)
+                if image:
+                    value, key = image
+                    result.images[ident[0], cid].append(
+                        (value, f"{source}, {key}, {loc}")
+                    )
+            if raw is None:
+                continue
             add_identity(runtime, ident, source, loc)
             if (
                 ident
@@ -1097,7 +1178,7 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
     if inputs.topology_report:
         for (uid, cid), entry in result.attempts.items():
             sid = entry[0][2]
-            if cid == sid and sid in cni:
+            if sid in cni:
                 result.sandboxes[uid, sid].extend(cni[sid])
     for pid, layer, exe, heap in kubelets:
         for obj in kubernetes.go_pods(

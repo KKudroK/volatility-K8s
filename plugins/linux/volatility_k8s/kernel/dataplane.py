@@ -51,6 +51,8 @@ class Evidence(NamedTuple):
     mode: Optional[str] = None
     chain: Optional[str] = None
     frontend: Optional[tuple] = None
+    service_port_name: Optional[str] = None
+    destination: Optional[tuple] = None
 
 
 def iptables_chain(name):
@@ -80,6 +82,8 @@ class Reader:
         )
 
     def number(self, address, typename):
+        if typename == "unsigned short" and not self.module.has_type(typename):
+            typename = "short unsigned int"
         return int(self.module.object(typename, offset=address, absolute=True))
 
     def text(self, address, limit=256):
@@ -146,10 +150,66 @@ class Reader:
             return str(address), port
 
 
+def filter_rule(reader, rp, fields, xt):
+    # Linux nft_expr_first/next/last and nft_compat.c's nft_match_large_eval.
+    # iptables-nft stores the kube-proxy ServicePortName in xt_comment_info.
+    rule, ops = fields["nft_rule"], fields["nft_expr_ops"]
+    offset, width = rule["dlen"]
+    if not 0 < width <= 16:
+        return
+    span = (offset % 8 + width + 7) // 8
+    dlen = int.from_bytes(reader.layer.read(rp + offset // 8, span), "little")
+    data = rp + rule["data"]
+    end = data + ((dlen >> (offset % 8)) & ((1 << width) - 1))
+    comments = set()
+    reject = False
+    while data < end:
+        operation = reader.pointer(data + fields["nft_expr"]["ops"])
+        size = reader.number(operation + ops["size"], "unsigned int")
+        private = data + fields["nft_expr"]["data"]
+        if not operation or size < reader.pointer_size or data + size > end:
+            return
+        typ = reader.pointer(operation + ops["type"])
+        name = reader.text(reader.pointer(typ + fields["nft_expr_type"]["name"]), 32)
+        if name in ("match", "target"):
+            owner = reader.pointer(operation + ops["data"])
+            xtname = reader.text(owner + xt["xt_" + name]["name"], 29)
+            if name == "target" and xtname == "REJECT":
+                reject = True
+            if name == "match" and xtname == "comment":
+                if size == private - data + reader.pointer_size:
+                    comment = reader.text(reader.pointer(private), 256)
+                elif size >= private - data + 256:
+                    comment = reader.text(private, 256)
+                else:
+                    return
+                if comment.endswith(" has no endpoints"):
+                    comments.add(comment.removesuffix(" has no endpoints"))
+        elif name == "reject":
+            reject = True
+        data += size
+    if reject and len(comments) == 1:
+        return comments.pop()
+
+
 def nftables(reader, net):
     fields = overlay.layout(reader.module, "nf_tables", NFT_MEMBERS)
     if not fields:
         raise ValueError("nftables layouts unavailable in ISF/BTF")
+    expr = overlay.layout(
+        reader.module,
+        "nf_tables",
+        {
+            "nft_rule": ("data", "dlen"),
+            "nft_expr": ("ops", "data"),
+            "nft_expr_ops": ("size", "type", "data"),
+            "nft_expr_type": ("name",),
+        },
+        bitfields=True,
+    )
+    xt = overlay.layout(
+        reader.module, "x_tables", {"xt_match": ("name",), "xt_target": ("name",)}
+    )
     root = reader.generic(net, "nf_tables", "nf_tables_net_id")
     table, chain, rule, nft_set = (
         fields[t] for t in ("nft_table", "nft_chain", "nft_rule", "nft_set")
@@ -171,6 +231,24 @@ def nftables(reader, net):
                 label,
             )
             for rp in reader.linked(cp + chain["rules"], rule["list"]):
+                if (
+                    name == "filter"
+                    and label in ("KUBE-SERVICES", "KUBE-EXTERNAL-SERVICES")
+                    and expr
+                    and xt
+                    and isinstance(expr["nft_rule"]["dlen"], tuple)
+                ):
+                    try:
+                        svc_port = filter_rule(reader, rp, expr, xt)
+                    except kernel.READ_ERRORS:
+                        svc_port = None
+                    if svc_port:
+                        yield Evidence(
+                            "Kernel Service Rule",
+                            f"iptables {name}/{label}, REJECT, {svc_port} has no endpoints, nft_rule VA {rp:#x}",
+                            "iptables",
+                            service_port_name=svc_port,
+                        )
                 yield Evidence(
                     "Kernel Netfilter Rule",
                     f"{name}/{label}, nft_rule VA {rp:#x}",
@@ -324,6 +402,7 @@ def virtual_servers(reader, net, frontends):
                             f"{target[0]} port {target[1]}, ip_vs_dest VA {dp:#x}, virtual service VA {ptr:#x}",
                             "ipvs",
                             frontend=frontend,
+                            destination=target,
                         )
 
 

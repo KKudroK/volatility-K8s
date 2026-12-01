@@ -10,7 +10,7 @@ from volatility3.plugins.linux.volatility_k8s.records import coredns
 
 
 ITEM = "dns_service_discovery"
-RECORD_TYPES = {1: "A", 28: "AAAA"}
+RECORD_TYPES = {1: "A", 28: "AAAA", 33: "SRV"}
 
 
 def response_values(observations, resources):
@@ -30,7 +30,8 @@ def response_values(observations, resources):
             labels = answer.name.rstrip(".").split(".")
             service = suffix = None
             if (
-                len(labels) > 3
+                answer.type in (1, 28)
+                and len(labels) > 3
                 and labels[2] == "svc"
                 and any(
                     question.name == answer.name
@@ -45,7 +46,7 @@ def response_values(observations, resources):
                     service = next(iter(matching.values()))
             value = {
                 "name": answer.name,
-                "address": answer.address,
+                "address": answer.address if answer.type in (1, 28) else None,
                 "type": RECORD_TYPES[answer.type],
                 "ttl": answer.ttl,
                 "message_id": message.id,
@@ -58,6 +59,13 @@ def response_values(observations, resources):
                 "cluster_domain": None,
                 "service": service,
             }
+            if answer.type == 33:
+                value.update(
+                    target=answer.target,
+                    port=answer.port,
+                    priority=answer.priority,
+                    weight=answer.weight,
+                )
             yield record, address, value
 
 

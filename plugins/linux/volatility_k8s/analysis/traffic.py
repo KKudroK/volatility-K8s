@@ -16,73 +16,14 @@ from volatility3.plugins.linux.volatility_k8s.analysis import (
     volumes,
     workloads,
 )
-from volatility3.plugins.linux.volatility_k8s.kernel import conntrack, dataplane, tasks
+from volatility3.plugins.linux.volatility_k8s.kernel import conntrack, tasks
+from volatility3.plugins.linux.volatility_k8s.kernel import dataplane as dataplane
 from volatility3.plugins.linux.volatility_k8s.records import kubernetes
 
 MISSING = "NOT RECOVERED"
 MODES = {"iptables", "nftables", "ipvs"}
-NODEPORT_TYPES = {"NodePort", "LoadBalancer"}
-
-
-def valid_ip(value):
-    try:
-        ip = network.canonical_address(value)
-    except ValueError:
-        return None
-    if not (ip.is_unspecified or ip.is_multicast or ip.is_link_local):
-        return ip
-
-
-def frontends(metadata, net, assigned):
-    """Index declared frontend addresses with independently observed node IPs."""
-    index = services.port_index(metadata)
-    sources = {
-        (*key, service["uid"]): "ClusterIP"
-        for key, values in index.items()
-        for service in values
-    }
-    host_ips = {
-        ip
-        for ip, namespaces in assigned.items()
-        if net.host_netns is not None
-        and namespaces == {net.host_netns}
-        and not (
-            ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast
-        )
-    }
-    for resource in metadata.services:
-        value = services.identity(resource)
-        spec = resource.get("spec", {})
-        declared_ips = {
-            v: "ExternalIP"
-            for raw in spec.get("externalIPs", ())
-            if (v := valid_ip(raw)) is not None
-        }
-        for ingress in (
-            resource.get("status", {}).get("loadBalancer", {}).get("ingress", ())
-        ):
-            # Proxy-mode load balancers may deliver traffic to another frontend.
-            if ingress.get("ipMode") in (None, "", "VIP") and (
-                vip := valid_ip(ingress.get("ip"))
-            ):
-                declared_ips.setdefault(vip, "LoadBalancer IP")
-        for port in spec.get("ports", ()):
-            proto, number = port.get("protocol") or "TCP", port.get("port")
-            if not services.valid_port(number):
-                continue
-            addresses = [
-                (ip, number, exposure) for ip, exposure in declared_ips.items()
-            ]
-            if spec.get("type") in NODEPORT_TYPES and services.valid_port(
-                port.get("nodePort")
-            ):
-                addresses.extend((ip, port["nodePort"], "NodePort") for ip in host_ips)
-            for ip, candidate_port, exposure in addresses:
-                key = ip, candidate_port, proto
-                if value not in index[key]:
-                    index[key].append(value)
-                sources.setdefault((*key, value["uid"]), exposure)
-    return index, sources
+frontends = network.frontends
+valid_ip = network.valid_ip
 
 
 def proxy_config(raw):
@@ -219,7 +160,9 @@ def nat_changes(value):
         ("SNAT", conntrack.IPS_SRC_NAT, "src", "dst"),
     ):
         before, after = endpoint(original, left), endpoint(reply, right)
-        if bits & bit and before != after:
+        if (
+            bits & bit or (name == "DNAT" and value.get("ipvs_destination"))
+        ) and before != after:
             changes[name] = before, after
     return changes
 
@@ -283,6 +226,9 @@ def flow_values(
         protocol = value.get("protocol") or socket.get("protocol")
         sid = value["service"]["uid"] if value.get("service") else None
         target = network.remote_endpoint(socket)
+        if value.get("conntrack_only"):
+            orig = value["original"]
+            target = protocol, valid_ip(orig["dst_address"]), orig["dst_port"]
         frontend = (
             exposure.get((target[1], target[2], protocol, sid)) if target else None
         )
@@ -298,13 +244,20 @@ def flow_values(
                 and p.get("nodePort" if frontend == "NodePort" else "port")
                 == original_port
             }
-            corroborated = len(service_ports) == 1 and any(
-                item["backend_address"] == value.get("backend_address")
+            matched = [
+                item
+                for item in candidates.get(sid, ())
+                if len(service_ports) == 1
+                and item["backend_address"] == value.get("backend_address")
                 and item["backend_port"] == value.get("backend_port")
                 and item["protocol"] == protocol
                 and item["service_port"] in service_ports
-                for item in candidates.get(sid, ())
-            )
+            ]
+            corroborated = bool(matched)
+            if value.get("conntrack_only") and matched:
+                uids = {verified_ref(item).get("uid") for item in matched}
+                if len(uids) == 1:
+                    value["backend_pod_uid"] = uids.pop()
         if "DNAT" in changes and sid and (frontend == "ClusterIP" or corroborated):
             kind = "SERVICE DNAT"
         elif "DNAT" in changes:
@@ -427,12 +380,19 @@ def chain_keys(resource):
 
 def service_rules(resources, ports, rules):
     chains = defaultdict(set)
+    names = defaultdict(set)
     for resource in resources:
+        meta = resource["metadata"]
+        for port in resource.get("spec", {}).get("ports", ()):
+            suffix = ":" + port["name"] if port.get("name") else ""
+            names[f"{meta['namespace']}/{meta['name']}{suffix}"].add(meta["uid"])
         for chain in chain_keys(resource):
             chains[chain].add(resource["metadata"]["uid"])
     matched = defaultdict(list)
     for rule in rules:
-        if rule.mode and rule.chain:
+        if rule.service_port_name:
+            uids = names[rule.service_port_name]
+        elif rule.mode and rule.chain:
             uids = chains[rule.mode, rule.chain]
         elif rule.mode and rule.frontend:
             uids = {item["uid"] for item in ports.get(rule.frontend, ())}
@@ -501,14 +461,18 @@ def service_details(resources, modes, rules):
             rule
             for rule in rules.get(meta["uid"], ())
             if rule.label in ("Kernel Service Chain", "IPVS Virtual Service")
+            or rule.service_port_name
         ]
         observed = sorted({rule.mode for rule in matches})
         mode = configured or (
             f"{observed[0]} (observed)" if len(observed) == 1 else None
         )
         lines.append(field("Proxy Mode", mode))
-        for rule in dict.fromkeys(rule.detail for rule in matches):
-            lines.append(field("Service Rules", rule))
+        for rule in dict.fromkeys(rules.get(meta["uid"], ())):
+            if rule.label not in ("IPVS Virtual Service", "IPVS Destination"):
+                lines.append(field("Service Rules", rule.detail))
+            if rule.label in ("IPVS Virtual Service", "IPVS Destination"):
+                lines.append(field(rule.label, rule.detail))
         lines.append("")
     return lines
 
@@ -571,6 +535,24 @@ def flow_details(flows, pods):
                 field("Source IP" if not direct else "Local Endpoint", local),
             )
         )
+        if flow.get("conntrack_only"):
+            path.append(field("Socket Owner", "NO SOCKET OWNER"))
+            if flow["source_uid"]:
+                path.append(
+                    field(
+                        "Source Pod Evidence",
+                        "source IP on workload network namespace interface",
+                    )
+                )
+            if flow.get("backend_pod_uid"):
+                path.append(
+                    field(
+                        "Destination Pod Evidence",
+                        "translated endpoint matches EndpointSlice Pod targetRef",
+                    )
+                )
+            if flow.get("conntrack_state"):
+                path.append(field("Conntrack State", flow["conntrack_state"]))
         if flow.get("fd") is not None:
             path.append(
                 field(
@@ -698,10 +680,9 @@ def reports(context, module, index, files, catalog, metadata, pod):
     inventory = network.collect_sockets(context, module, index, files)
     ports, exposure = frontends(metadata, net, assigned)
     network.enrich_sockets(index, net, metadata, inventory, assigned, ports)
-    try:
-        tracked, limitation = conntrack.collect(context, module)
-    except kernel.READ_ERRORS as exc:
-        tracked, limitation = [], kernel.failure_reason(exc)
+    tracked, limitation, rules = network.collect_service_connections(
+        context, module, net, ports
+    )
     by_service = defaultdict(list)
     for candidate in all_candidates:
         if (service := candidate["service"]) is not None:
@@ -719,6 +700,17 @@ def reports(context, module, index, files, catalog, metadata, pod):
             by_service,
         )
     )
+    owners = defaultdict(set)
+    for uid, namespace in network.pod_netns(index, net):
+        owners[namespace].add(uid)
+    for flow in flows:
+        if flow.get("conntrack_only"):
+            address = valid_ip(flow["original"]["src_address"])
+            namespaces = assigned.get(address, ())
+            if len(namespaces) == 1 and net.host_netns not in namespaces:
+                uids = owners[next(iter(namespaces))]
+                if len(uids) == 1:
+                    flow["source_uid"] = next(iter(uids))
     translated_sockets = {v.get("socket_address") for v in flows if v["nat"]}
     translated_sockets.update(
         inventory.sockets_by_address.get(v.get("socket_address"), {})
@@ -763,7 +755,6 @@ def reports(context, module, index, files, catalog, metadata, pod):
         or c in scoped_candidates
     ]
     modes = set(proxy_modes(context, index, catalog, net))
-    rules, _ = dataplane.collect(context, module, net.host_netns, ports)
     matched_rules = service_rules(metadata.services, ports, rules)
     paths, graph, details, relation = flow_details(flows, pods)
     lines = []

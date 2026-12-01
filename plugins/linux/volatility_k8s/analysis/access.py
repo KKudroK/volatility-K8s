@@ -78,6 +78,12 @@ class Mounted(NamedTuple):
     hosts: tuple
     exposure: str
 
+    @property
+    def display_volume(self):
+        if self.kind == "PVC" and not self.hosts:
+            return f"{self.volume} (declared)"
+        return self.volume
+
 
 class OpenFile(NamedTuple):
     uid: str
@@ -113,8 +119,20 @@ def observed_mounts(metadata, records, uid, namespace, observed, labels):
     for name, decl in declarations.items():
         kind, source = volumes.source_of(decl)
         if kind == "persistentVolumeClaim":
-            _, pv, confirmed = volumes.claim_resources(
-                metadata, namespace, source.get("claimName")
+            observations = [
+                (mp, data)
+                for key, mp in mount_specs.items()
+                if mp.get("name") == name
+                for data in raw.get(key, ())
+            ]
+            _, pv, confirmed = volumes.mounted_claim_resources(
+                metadata,
+                namespace,
+                source.get("claimName"),
+                uid,
+                name,
+                source,
+                observations,
             )
             claims[name] = pv, confirmed
 
@@ -142,8 +160,12 @@ def observed_mounts(metadata, records, uid, namespace, observed, labels):
                     cid,
                     labels.get(cid, cid),
                     output.cell(data["path"]),
-                    output.cell(name) if hosts else "-",
-                    ("PVC" if kind == "persistentVolumeClaim" else kind)
+                    output.cell(name)
+                    if hosts or kind == "persistentVolumeClaim"
+                    else "-",
+                    "PVC"
+                    if kind == "persistentVolumeClaim"
+                    else kind
                     if hosts
                     else "-",
                     "RO" if data["read_only"] else "RW",
@@ -205,8 +227,8 @@ def peer_name(member, uid, identities):
 
 def shared_lines(uid, identities, mount_groups, inode_groups):
     for group in mount_groups:
-        names = sorted({m.volume for m in group if m.volume != "-"})
-        kinds = sorted({m.kind for m in group if m.kind != "-"})
+        names = sorted({m.volume for m in group if m.hosts})
+        kinds = sorted({m.kind for m in group if m.hosts})
         yield "Volume: " + (", ".join(names) or MISSING)
         yield "  Type: " + (", ".join(kinds) or MISSING)
         yield from sorted(
@@ -303,7 +325,14 @@ def reports(metadata, index, observed, pod):
         exposed = set()
         for m in pod_mounts[uid]:
             mount_rows.add(
-                (m.container, m.path, m.volume, m.access, m.filesystem_root, m.subpath)
+                (
+                    m.container,
+                    m.path,
+                    m.display_volume,
+                    m.access,
+                    m.filesystem_root,
+                    m.subpath,
+                )
             )
             if m.exposure:
                 for host in m.hosts:
@@ -319,7 +348,7 @@ def reports(metadata, index, observed, pod):
                 f.flags,
                 f.inode,
                 f.mounted.path if f.mounted else "-",
-                f.mounted.volume if f.mounted else "-",
+                f.mounted.display_volume if f.mounted else "-",
                 f.path_status,
             )
             for f in sorted(

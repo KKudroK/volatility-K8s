@@ -214,7 +214,7 @@ def _record(module, layer, address, zones_disabled):
                 or None
             )
         )
-    return {
+    record = {
         "address": address,
         "family": family,
         "protocol": protocol,
@@ -227,6 +227,15 @@ def _record(module, layer, address, zones_disabled):
         "zone": 0 if zones_disabled else _optional(lambda: _zone(conn)),
         "status": _optional(lambda: int(conn.status)),
     }
+    if protocol == 6:
+        state = _optional(
+            lambda: module.get_enumeration("tcp_conntrack").lookup(
+                int(conn.proto.tcp.state)
+            )
+        )
+        if state:
+            record["tcp_state"] = state.removeprefix("TCP_CONNTRACK_")
+    return record
 
 
 def collect(context, module):

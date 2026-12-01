@@ -4,6 +4,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 from functools import lru_cache
 
+from volatility3.framework.symbols import linux
 from volatility3.plugins.linux import mountinfo
 from volatility3.plugins.linux.volatility_k8s import kernel
 from volatility3.plugins.linux.volatility_k8s.kernel import vfs as cached_vfs
@@ -95,15 +96,56 @@ class Catalog:
                 self.by_task[address] = found[scope]
                 if record.pid == 1:
                     self.host = found[scope]
-            except kernel.READ_ERRORS as exc:
+            except (*kernel.READ_ERRORS, RecursionError) as exc:
                 self.errors[address] = kernel.failure_reason(exc)
         self._aliases = {}
+
+    def mount_points(self, ns, tree):
+        if (
+            ns.has_member("list")
+            or not ns.has_member("mounts")
+            or ns.mounts.vol.type_name != self.module.symbol_table_name + "!rb_root"
+        ):
+            yield from ns.get_mount_points()
+            return
+
+        # Volatility 3 v2.28.2 rb_root.get_nodes() recursively follows both
+        # children. Walk in the same order without revisiting a corrupt node.
+        pending = [ns.mounts.rb_node]
+        seen = set()
+        while pending:
+            node = pending.pop()
+            if not node:
+                continue
+            try:
+                address = int(node) & self.mask
+                if address in seen:
+                    tree.incomplete = "Repeated node in mount namespace tree"
+                    continue
+                seen.add(address)
+                if not node.is_readable():
+                    tree.incomplete = "Unreadable node in mount namespace tree"
+                    continue
+            except (*kernel.READ_ERRORS, RecursionError) as exc:
+                tree.incomplete = kernel.failure_reason(exc)
+                continue
+            for child in ("rb_right", "rb_left"):
+                try:
+                    pending.append(getattr(node, child))
+                except (*kernel.READ_ERRORS, RecursionError) as exc:
+                    tree.incomplete = kernel.failure_reason(exc)
+            try:
+                yield linux.LinuxUtilities.container_of(
+                    node, "mount", "mnt_node", self.module
+                )
+            except (*kernel.READ_ERRORS, RecursionError) as exc:
+                tree.incomplete = kernel.failure_reason(exc)
 
     def read_geometry(self, scope, ns, task, parent_data):
         tree = Geometry(scope, {}, defaultdict(list), parent_data)
         seen = set()
         try:
-            for m in ns.get_mount_points():
+            for m in self.mount_points(ns, tree):
                 try:
                     vfs = m.mnt.vol.offset & self.mask
                     seen.add(vfs)
@@ -123,18 +165,18 @@ class Catalog:
                         None,
                     )
                     tree.mounts[vfs] = mount
-                except kernel.READ_ERRORS as exc:
+                except (*kernel.READ_ERRORS, RecursionError) as exc:
                     tree.incomplete = kernel.failure_reason(exc)
                     continue
                 try:
                     mount.info = mountinfo.MountInfo.get_mountinfo(m, task)
-                except kernel.READ_ERRORS:
+                except (*kernel.READ_ERRORS, RecursionError):
                     pass
             if ns.has_member("nr_mounts") and int(ns.nr_mounts) != len(seen):
-                tree.incomplete = (
+                tree.incomplete = tree.incomplete or (
                     f"Read {len(seen)} of {int(ns.nr_mounts)} namespace mounts"
                 )
-        except kernel.READ_ERRORS as exc:
+        except (*kernel.READ_ERRORS, RecursionError) as exc:
             tree.incomplete = kernel.failure_reason(exc)
         return tree
 

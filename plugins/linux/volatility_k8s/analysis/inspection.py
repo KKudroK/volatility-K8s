@@ -176,7 +176,7 @@ def container_state(report, label, observations, live=()):
             report.show(title, values, indent)
 
 
-def containers(report, specs, statuses, runtime):
+def containers(report, specs, statuses, runtime, images):
     groups = [
         (heading, named(specs, spec_key), named(statuses, status_key))
         for heading, spec_key, status_key in GROUPS
@@ -208,7 +208,9 @@ def containers(report, specs, statuses, runtime):
             prefixed = {workloads.full_cid(v) for v, _ in ids}
             ids.extend((cid, ref) for cid, ref in live if cid not in prefixed)
             report.show("Container ID", ids, 4)
-            report.show("Image", fields(decl, "image") or fields(st, "image"), 4)
+            image = fields(decl, "image") or fields(st, "image")
+            observed = [entry for cid, _ in live for entry in images.get(cid, ())]
+            report.show("Image", image or observed, 4)
             report.show("Image ID", fields(st, "imageID"), 4)
             for label, key in (("Port", "containerPort"), ("Host Port", "hostPort")):
                 report.show(label, fields(decl, "ports"), 4, lambda v: ports(v, key))
@@ -467,7 +469,8 @@ def describe(metadata, records, inventory, identity, objects):
             or None
         ),
     )
-    containers(report, specs, container_observations, runtime)
+    images = {cid: metadata.images.get((uid, cid), ()) for cid in live_ids}
+    containers(report, specs, container_observations, runtime, images)
     report.heading("Conditions")
     conditions = named(statuses, "conditions", "type")
     if not conditions:

@@ -108,8 +108,12 @@ def refers_to_claim(volume, claim):
 
 
 def binding(namespace, name, pvcs, pvs):
-    result = {"pvc": name}
     claim, volume = bound_resources(namespace, name, pvcs, pvs)
+    return binding_values(name, claim, volume)
+
+
+def binding_values(name, claim, volume):
+    result = {"pvc": name}
     if claim:
         result.update(
             pvc_uid=claim["metadata"]["uid"], pvc_source=claim.get("_location")
@@ -298,12 +302,6 @@ class Observations:
                     expected = declared_source_path(data)
                     matched = expected is not None and expected in aliases
                     data["declared_host_path_visible"] = True if matched else None
-                    claim = data.get("declared_binding", {})
-                    if matched and claim.get("pvc_uid") and claim.get("pv_uid"):
-                        data.update(claim)
-                        pair = (claim["pvc_uid"], claim["pv_uid"])
-                        mount_bindings[address, m.vfs] = pair
-                        bound_owners[pair].add(owner)
                 self.mounts[address].append((m, data))
                 if not access_report:
                     mount_owners[m.sb, m.root_dentry].add(owner)
@@ -344,6 +342,47 @@ class Observations:
 
         if access_report:
             return
+
+        # Resolve a recreated claim only after every mount for this Pod volume
+        # is available. Sharing then uses the same generation as --pod-volumes.
+        from volatility3.plugins.linux.volatility_k8s.analysis import volumes
+
+        groups = defaultdict(list)
+        for address, values in self.mounts.items():
+            uid = index[address].owner.uid
+            for m, data in values:
+                claim_name = data.get("declared_binding", {}).get("pvc")
+                if claim_name:
+                    mp = {
+                        "subPath": data.get("sub_path"),
+                        "subPathExpr": data.get("sub_path_expr"),
+                    }
+                    groups[uid, data["volume_name"], claim_name].append(
+                        (address, m, mp, data)
+                    )
+        for (uid, vol, name), entries in groups.items():
+            namespace = metadata.pods[uid]["metadata"].get("namespace")
+            src = {"claimName": name}
+            observations = [(mp, data) for _, _, mp, data in entries]
+            claim, pv, confirmed = volumes.mounted_claim_resources(
+                metadata, namespace, name, uid, vol, src, observations
+            )
+            if not confirmed or not pv.get("metadata", {}).get("uid"):
+                continue
+            values = binding_values(name, claim, pv)
+            source_path = values.pop("declared_host_path")
+            pair = (values["pvc_uid"], values["pv_uid"])
+            for address, m, mp, data in entries:
+                data["declared_binding"] = values
+                data["declared_host_path"] = source_path
+                if volumes.verified_hosts(
+                    uid, vol, "persistentVolumeClaim", src, pv, mp, data
+                ):
+                    data.update(values)
+                    if source_path:
+                        data["declared_host_path_visible"] = True
+                    mount_bindings[address, m.vfs] = pair
+                    bound_owners[pair].add((uid, index[address].owner.cid))
 
         def mount_holders(address, m):
             root = mount_owners[m.sb, m.root_dentry]

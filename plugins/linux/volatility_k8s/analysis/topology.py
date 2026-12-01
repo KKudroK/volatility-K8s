@@ -442,13 +442,7 @@ def reports(context, module, index, metadata, pod):
             by_pod[record.owner.uid][record.owner.cid].append(address)
     for uid, (name, namespace) in pods.items():
         tasks = by_pod[uid]
-        sandboxes = {}
-        for cid in sorted(tasks):
-            entry = metadata.attempts.get((uid, cid))
-            if entry and entry[0][:2] == (uid, cid) and entry[0][2] in tasks:
-                sid = entry[0][2]
-                if sid not in sandboxes or sid == cid:
-                    sandboxes[sid] = entry[1:]
+        sandboxes, anchors = network.sandbox_tasks(metadata, uid, tasks)
         namespaces = {
             ns
             for addrs in tasks.values()
@@ -477,7 +471,7 @@ def reports(context, module, index, metadata, pod):
                 metadata,
                 uid,
                 sandboxes,
-                tasks,
+                anchors,
                 topology,
                 route_data,
                 devices,
@@ -544,7 +538,7 @@ def reports(context, module, index, metadata, pod):
             )
         )
         ips, _ = pod_addresses(uid, metadata, runtime_ips, namespaces, topology)
-        lines.extend(graph(topology, name, ips, sandboxes, tasks, namespaces, links))
+        lines.extend(graph(topology, name, ips, sandboxes, anchors, namespaces, links))
         if topology.issues:
             lines.extend(
                 (
