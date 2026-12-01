@@ -803,6 +803,19 @@ class Metadata:
                     )
         if not details:
             return
+        for (uid, cid), observations in sorted(self.images.items()):
+            if cid not in owners[uid]:
+                continue
+            values = {value for value, _ in observations}
+            yield evidence(
+                uid,
+                "container_image",
+                next(iter(values)) if len(values) == 1 else None,
+                "OCI config.json",
+                "; ".join(location for _, location in observations),
+                cid,
+                status="observed" if len(values) == 1 else "unknown",
+            )
         for (uid, cid), (ident, src, loc) in self.attempts.items():
             _, _, sid, _, _, container, attempt = ident
             yield evidence(uid, "sandbox_id", sid, src, loc, cid)
