@@ -1,6 +1,8 @@
 """Public entry point for Kubernetes workload evidence."""
 
-from volatility3.framework import interfaces, renderers
+import logging
+
+from volatility3.framework import exceptions, interfaces, renderers
 from volatility3.framework.configuration import requirements
 from volatility3.framework.symbols import linux
 from volatility3.framework.symbols.linux import network as linux_network
@@ -104,7 +106,7 @@ REPORT_TITLES = {
 
 
 class VolatilityK8s(interfaces.plugins.PluginInterface):
-    """Recover Kubernetes workload evidence. Combine feature flags or omit them for the full report."""
+    """Recover Kubernetes workload evidence. Choose one feature flag or omit flags for the full report."""
 
     _required_framework_version = (2, 13, 0)
     _version = (0, 17, 0)
@@ -297,6 +299,10 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
 
     def run(self) -> renderers.TreeGrid:
         items = {item for flag, (item, _) in FEATURES.items() if self.config.get(flag)}
+        if len(items) > 1:
+            message = "Select only one feature option, or omit feature options for the full report."
+            logging.getLogger(__name__).error(message)
+            raise exceptions.PluginRequirementException(message)
         pod = self.config.get("pod")
         if items == {"workload_attribution"}:
             return output.pod_grid(self._rows(items))
