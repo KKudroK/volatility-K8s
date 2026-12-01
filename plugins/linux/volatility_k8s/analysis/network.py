@@ -23,6 +23,29 @@ DEVICE_LIST = "net.dev_base_head"
 SOCKET_CHAIN = "file.private_data -> socket.sk"
 
 
+def sandbox_tasks(metadata, uid, tasks):
+    """Bind runtime sandbox IDs to current task holders, including a missing pause."""
+    sources, holders = {}, defaultdict(list)
+    for cid, addresses in sorted(tasks.items()):
+        entry = metadata.attempts.get((uid, cid))
+        if not entry or entry[0][:2] != (uid, cid):
+            continue
+        sid = entry[0][2]
+        if not sid:
+            continue
+        holders[sid].extend(addresses)
+        if sid not in sources or cid == sid:
+            sources[sid] = entry[1:]
+    anchors = dict(tasks)
+    anchors.update(
+        {
+            sid: sorted(set(tasks.get(sid, addresses)))
+            for sid, addresses in holders.items()
+        }
+    )
+    return sources, anchors
+
+
 def topology_evidence(uid, field, value, source, location, **kwargs):
     return workloads.evidence(
         uid if uid is not None else renderers.NotApplicableValue(),
@@ -159,16 +182,10 @@ def topology_rows(index, topology, metadata):
             )
 
         # Stage 5 already corroborates these runtime IDs with current cgroups.
-        # The sandbox's own task supplies the namespace, never its process name.
-        sandboxes = {}
-        for cid in sorted(containers):
-            entry = metadata.attempts.get((uid, cid))
-            if entry and entry[0][:2] == (uid, cid) and entry[0][2] in containers:
-                sid = entry[0][2]
-                if sid not in sandboxes or cid == sid:
-                    sandboxes[sid] = entry[1:]
+        # Use the sandbox task when resident, otherwise its current workload holders.
+        sandboxes, anchors = sandbox_tasks(metadata, uid, containers)
         for sid, (source, location) in sorted(sandboxes.items()):
-            for address in containers[sid]:
+            for address in anchors[sid]:
                 ns = topology.task_netns.get(address)
                 record = index[address]
                 observation = topology.namespaces.get(ns, {})
@@ -183,7 +200,7 @@ def topology_rows(index, topology, metadata):
                     },
                     f"{source} + {TASK_NETNS}",
                     f"{location}; {record.location}",
-                    cid=sid,
+                    cid=record.owner.cid,
                     pid=record.pid,
                     status="observed" if ns is not None else "partial",
                     reason=None
@@ -201,7 +218,7 @@ def topology_rows(index, topology, metadata):
                 reason="No confirmed sandbox ID linked to a current task",
             )
 
-        yield pod_host_sharing(uid, sandboxes, containers, index, topology)
+        yield pod_host_sharing(uid, sandboxes, anchors, index, topology)
         host_source = topology.host_netns_source or "host network namespace"
         for addresses in containers.values():
             for address in addresses:

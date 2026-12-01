@@ -961,7 +961,6 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
     declarations = defaultdict(list)
     resources, seen = [], set()
     dbs, cni = defaultdict(dict), defaultdict(list)
-    active_cids = set().union(*active.values())
     for _, inode, path in cached_files:
         if not inputs.matches_file(path):
             continue
@@ -984,11 +983,7 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
                 continue
             if inputs.topology_report and (match := sandbox.CACHE_FILE.search(path)):
                 sid = match[1]
-                if (
-                    raw
-                    and sid in active_cids
-                    and (fact := sandbox.cni_cache(raw, sid, path))
-                ):
+                if raw and (fact := sandbox.cni_cache(raw, sid, path)):
                     cni[sid].append(fact)
                 continue
             if raw is None:
@@ -1135,7 +1130,7 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
     if inputs.topology_report:
         for (uid, cid), entry in result.attempts.items():
             sid = entry[0][2]
-            if cid == sid and sid in cni:
+            if sid in cni:
                 result.sandboxes[uid, sid].extend(cni[sid])
     for pid, layer, exe, heap in kubelets:
         for obj in kubernetes.go_pods(
