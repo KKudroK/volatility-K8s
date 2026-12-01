@@ -6,7 +6,7 @@ import re
 import struct
 from bisect import bisect_right
 from dataclasses import dataclass
-from typing import Tuple
+from typing import Tuple, Union
 
 from volatility3.framework import exceptions
 from volatility3.framework.layers import scanners
@@ -46,10 +46,21 @@ class DNSAnswer:
 
 
 @dataclass(frozen=True)
+class SRVAnswer:
+    name: str
+    priority: int
+    weight: int
+    port: int
+    target: str
+    ttl: int
+    type: int = 33
+
+
+@dataclass(frozen=True)
 class DNSMessage:
     id: int
     questions: Tuple[DNSQuestion, ...]
-    answers: Tuple[DNSAnswer, ...]
+    answers: Tuple[Union[DNSAnswer, SRVAnswer], ...]
     length: int
     sha256: str
 
@@ -130,7 +141,7 @@ def parse_response(data):
         boundaries = set()
         qname, pos = _name(data, _HEADER.size, boundaries)
         qtype, qclass = _QUESTION.unpack_from(data, pos)
-        if qname == "." or qclass != 1 or qtype not in (1, 28, 255):
+        if qname == "." or qclass != 1 or qtype not in (1, 28, 33, 255):
             return None
         pos += _QUESTION.size
         answers = []
@@ -163,6 +174,16 @@ def parse_response(data):
                     if section == 0 and name == qname and qtype in (typ, 255):
                         address = str(ipaddress.ip_address(data[pos:end]))
                         answers.append(DNSAnswer(name, address, typ, ttl))
+                if (
+                    section == 0
+                    and name == qname
+                    and cls == 1
+                    and typ == 33
+                    and qtype in (33, 255)
+                ):
+                    priority, weight, port = struct.unpack_from("!3H", data, pos)
+                    target, _ = _name(data, pos + 6, boundaries, end)
+                    answers.append(SRVAnswer(name, priority, weight, port, target, ttl))
                 pos = end
     except (struct.error, ValueError):
         return None
@@ -185,7 +206,7 @@ def parse_query(data):
             return None
         name, pos = _name(data, _HEADER.size, set())
         typ, cls = _QUESTION.unpack_from(data, pos)
-        if name == "." or cls != 1 or typ not in (1, 28, 255):
+        if name == "." or cls != 1 or typ not in (1, 28, 33, 255):
             return None
         pos += _QUESTION.size
         if ar:
@@ -222,13 +243,17 @@ def _candidate_offsets(prefix, queries=False):
             or (queries and _query_header(flags, qd, an, ns, ar))
         ):
             continue
-        first = offset + _HEADER.size
-        service_size = prefix[first]
-        second = first + 1 + service_size
-        if 0 < service_size <= 63 and second < len(prefix):
-            namespace_size = prefix[second]
-            if 0 < namespace_size <= 63 and second + 1 + namespace_size == len(prefix):
-                yield offset
+        position = offset + _HEADER.size
+        for count in range(1, 5):
+            size = prefix[position]
+            position += size + 1
+            if not 0 < size <= 63 or position > len(prefix):
+                break
+            if position == len(prefix):
+                # service.namespace or _port._proto.service.namespace before "svc".
+                if count in (2, 4):
+                    yield offset
+                break
 
 
 def _service_locations(context, layer, sections, starts, queries):
@@ -236,8 +261,8 @@ def _service_locations(context, layer, sections, starts, queries):
     for anchor in layer.scan(context, scanner, sections=sections):
         section_start, size = sections[bisect_right(starts, anchor) - 1]
         section_end = section_start + size
-        # Two DNS labels of at most 63 octets each can precede the svc label.
-        before = max(section_start, anchor - _HEADER.size - 2 * 64)
+        # A DNS name occupies at most 255 octets on the wire.
+        before = max(section_start, anchor - _HEADER.size - 255)
         if anchor - before < _HEADER.size + 4:
             continue
         try:
