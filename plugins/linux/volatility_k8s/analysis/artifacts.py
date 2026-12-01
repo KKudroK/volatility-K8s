@@ -65,7 +65,7 @@ def ranges(spans):
     return ", ".join(f"[{start}, {end})" for start, end in spans) or "None"
 
 
-def artifact_groups(found, mounts_by_task, labels):
+def artifact_groups(found, mounts_by_task, labels, mount_data):
     """Preserve each container path and inode while grouping its FD and dentry witnesses."""
     groups = {}
     for item in found:
@@ -80,7 +80,14 @@ def artifact_groups(found, mounts_by_task, labels):
         if layer is None and mounted and mounted.hosts:
             layer = mounted.kind
         if layer is None:
-            layer = "Filesystem mount" if mounted else MISSING
+            data = (
+                mount_data.get((record.task.vol.offset, mount.vfs), {}) if mount else {}
+            )
+            fs = data.get("fs_type")
+            if fs == "overlay" and mounted and mounted.path == "/":
+                layer = "OverlayFS root"
+            else:
+                layer = f"{fs} mount" if fs else MISSING
         deleted = info.get("deleted", False)
         key = (cid, path, inode, mounted, layer, deleted)
         if key not in groups:
@@ -100,16 +107,18 @@ def artifact_groups(found, mounts_by_task, labels):
     return groups
 
 
-def artifact_details(path, cid, name, mounted, layer, deleted, group):
+def artifact_details(cid, name, mounted, layer, deleted, group):
     result = group["result"]
-    path = output.printable(path)
     summary = [
-        ("File Path", path),
         ("Pod", name),
         ("Container", group["container"]),
         ("Container ID", cid),
         ("Mount Point", mounted.path if mounted else MISSING),
-        ("Volume", mounted.display_volume if mounted else "-"),
+        *(
+            [("Volume", mounted.display_volume)]
+            if mounted and mounted.volume != "-"
+            else []
+        ),
         ("Storage Layer", layer),
         ("Path Scope", ", ".join(sorted(group["scopes"]))),
         ("Deleted", "YES" if deleted else "NO" if deleted is False else MISSING),
@@ -187,6 +196,53 @@ def artifact_attribution(
         yield f"     └── Pod: {name}"
 
 
+def artifact_sections(groups, name, container_roots):
+    file_members = volume_file_members(groups)
+    table, details, attribution = [], [], []
+    by_path = defaultdict(list)
+    for key, group in groups.items():
+        cid, path, *_ = key
+        by_path[path, cid].append((key, group))
+    for (path, cid), variants in sorted(by_path.items()):
+        outcomes, trees = {}, {}
+        details.append(f"{'File Path':<19}: {output.printable(path)}")
+        for (_, _, inode, mounted, layer, deleted), group in variants:
+            result = group["result"]
+            recovered = (
+                f"{result['recovered_bytes']}/{result['file_size']}"
+                if result
+                else MISSING
+            )
+            outcomes[recovered, status(result)] = None
+            details.extend(
+                (*artifact_details(cid, name, mounted, layer, deleted, group), "")
+            )
+            tree = tuple(
+                artifact_attribution(
+                    path,
+                    cid,
+                    mounted,
+                    layer,
+                    name,
+                    group,
+                    file_members.get((mounted.volume, inode)) if mounted else None,
+                    container_roots,
+                )
+            )
+            trees[tree] = None
+        table.append(
+            (
+                output.cell(path),
+                group["container"],
+                ", ".join(count for count, _ in outcomes),
+                ", ".join(state for _, state in outcomes),
+            )
+        )
+        for tree in trees:
+            attribution.extend((*tree, ""))
+    return table, details, attribution
+
+
 def reports(module, index, catalog, metadata, observed, pod, opener):
     pods = {
         inventory.pod_uid: (
@@ -252,8 +308,7 @@ def reports(module, index, catalog, metadata, observed, pod, opener):
     for uid, (records, name, ns, _) in pods.items():
         if not records and uid not in found:
             continue
-        groups = artifact_groups(found[uid], mounts_by_task, labels[uid])
-        file_members = volume_file_members(groups)
+        groups = artifact_groups(found[uid], mounts_by_task, labels[uid], mount_data)
         lines = [f"POD: {name} ({ns})", f"Pod UID: {uid}", "", "[EPHEMERAL STORAGE]"]
         storage_rows = sorted(ephemeral[uid])
         lines.extend(
@@ -294,42 +349,7 @@ def reports(module, index, catalog, metadata, observed, pod, opener):
         if not writable[uid]:
             lines.extend((MISSING, ""))
 
-        table, details, attribution = [], [], []
-        for (cid, path, inode, mounted, layer, deleted), group in sorted(
-            groups.items(), key=lambda entry: (entry[0][1], entry[0][0])
-        ):
-            result = group["result"]
-            recovered = (
-                f"{result['recovered_bytes']}/{result['file_size']}"
-                if result
-                else MISSING
-            )
-            table.append(
-                (
-                    output.cell(path),
-                    group["container"],
-                    recovered,
-                    status(result),
-                )
-            )
-            details.extend(
-                (*artifact_details(path, cid, name, mounted, layer, deleted, group), "")
-            )
-            attribution.extend(
-                (
-                    *artifact_attribution(
-                        path,
-                        cid,
-                        mounted,
-                        layer,
-                        name,
-                        group,
-                        file_members.get((mounted.volume, inode)) if mounted else None,
-                        container_roots,
-                    ),
-                    "",
-                )
-            )
+        table, details, attribution = artifact_sections(groups, name, container_roots)
         lines.append("[RECOVERABLE FILE ARTIFACTS]")
         lines.extend(
             output.text_table(("FILE PATH", "CONTAINER", "RECOVERED", "STATUS"), table)
