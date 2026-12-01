@@ -1,8 +1,10 @@
 """Report Pod volume declarations and the host paths visible from each container."""
 
+import re
 from collections import defaultdict
 
 from volatility3.plugins.linux.volatility_k8s import output
+from volatility3.plugins.linux.volatility_k8s.records import containerd
 from volatility3.plugins.linux.volatility_k8s.analysis import (
     inspection,
     storage,
@@ -75,6 +77,9 @@ def pod_declarations(metadata, uid):
     for spec in specs:
         for vol in inspection.dict_items(spec.get("volumes")):
             if vol.get("name"):
+                pvc = vol.get("persistentVolumeClaim")
+                if wire_spec and isinstance(pvc, dict):
+                    vol = {**vol, "persistentVolumeClaim": {"readOnly": False, **pvc}}
                 volumes[vol["name"]].append(vol)
         for _, group, _ in inspection.GROUPS:
             for container in inspection.dict_items(spec.get(group)):
@@ -83,6 +88,8 @@ def pod_declarations(metadata, uid):
                         normalized = dict(mp)
                         if wire_spec:
                             normalized.setdefault("readOnly", False)
+                            for key in ("subPath", "subPathExpr"):
+                                normalized.setdefault(key, "")
                         mounts[container["name"], mp["mountPath"]].append(normalized)
 
     def agreed(values):
@@ -144,7 +151,53 @@ def claim_resources(metadata, namespace, name):
     return claim or {}, pv or {}, False
 
 
-def claim_details(namespace, name, claim, pv, confirmed):
+def mounted_claim_resources(metadata, namespace, name, uid, vol, src, observations):
+    claim, pv, confirmed = claim_resources(metadata, namespace, name)
+    if claim or not observations:
+        return claim, pv, confirmed
+    # A recreated claim can leave both generations in memory. Require the
+    # mounted backing path, the PVC target name, and the reverse immutable UID.
+    candidates = []
+    for candidate in metadata.pvcs:
+        c, p = storage.bound_resources(namespace, name, [candidate], metadata.pvs)
+        if p and all(
+            verified_hosts(uid, vol, "persistentVolumeClaim", src, p, mp, data)
+            for mp, data in observations
+        ):
+            candidates.append((c, p, True))
+    return storage.unique(candidates) or (claim, pv, confirmed)
+
+
+def mounted_pv_name(uid, namespace, claim_name, observations):
+    """Identify the PV directory at this Pod's observed PVC mount point."""
+    csi = f"/pods/{uid}/volumes/kubernetes.io~csi/"
+    local_suffix = f"_{namespace}_{claim_name}"
+    names = set()
+    for data in observations:
+        for path in (*data["host_aliases"], data.get("mount_root")):
+            if not isinstance(path, str):
+                continue
+            base, sep, leaf = path.rpartition("/")
+            if leaf == "mount" and csi in base:
+                _, _, name = base.rpartition(csi)
+            elif (
+                namespace
+                and claim_name
+                and leaf.endswith(local_suffix)
+                and (
+                    base.endswith("/local-path-provisioner")
+                    or base == "/var/lib/rancher/k3s/storage"
+                )
+            ):
+                name = leaf.removesuffix(local_suffix)
+            else:
+                continue
+            if re.fullmatch("pvc-" + containerd.UID.pattern, name):
+                names.add(name)
+    return storage.unique(names)
+
+
+def claim_details(namespace, name, claim, pv, confirmed, mounted_name=None):
     cs, status = claim.get("spec") or {}, claim.get("status") or {}
     ps, csi = pv.get("spec") or {}, (pv.get("spec") or {}).get("csi") or {}
     capacity = (ps.get("capacity") or {}).get("storage") or (
@@ -163,7 +216,7 @@ def claim_details(namespace, name, claim, pv, confirmed):
     fields = {
         "PVC Name": name,
         "PVC Namespace": namespace,
-        "PV Name": pv.get("metadata", {}).get("name"),
+        "PV Name": pv.get("metadata", {}).get("name") or cs.get("volumeName"),
         "Binding Status": binding,
         "Storage Class": cs.get("storageClassName", ps.get("storageClassName")),
         "Capacity": capacity,
@@ -178,6 +231,8 @@ def claim_details(namespace, name, claim, pv, confirmed):
         fields["PV Phase"] = pv_phase
     if cs.get("volumeName") and not pv:
         fields["PVC Target (declared)"] = cs["volumeName"]
+    if mounted_name:
+        fields["PV directory (mounted)"] = mounted_name
     if csi.get("volumeHandle"):
         fields["CSI Volume Handle"] = csi["volumeHandle"]
     for label, value in fields.items():
@@ -273,6 +328,7 @@ def reports(metadata, index, observed, pod):
         name = output.cell(pod_name.text_value)
         namespace = ns.text_value if isinstance(ns.text_value, str) else None
         volumes, mounts = pod_declarations(metadata, uid)
+        declared_containers = {container for container, _ in mounts}
         visible = observed_mounts(metadata, uid, records, observed)
         kernel_volumes(uid, visible, volumes, mounts)
         inventory_rows, mount_rows, details = [], set(), []
@@ -289,10 +345,26 @@ def reports(metadata, index, observed, pod):
             pv, confirmed = {}, False
             if kind == "persistentVolumeClaim":
                 claim_name = src.get("claimName")
-                claim, pv, confirmed = claim_resources(metadata, namespace, claim_name)
+                observations = [
+                    (spec, data)
+                    for key, spec in mounts.items()
+                    if spec.get("name") == vol
+                    for data in visible.get(key, ())
+                ]
+                claim, pv, confirmed = mounted_claim_resources(
+                    metadata, namespace, claim_name, uid, vol, src, observations
+                )
                 claims[vol] = pv, confirmed
+                mounted_name = mounted_pv_name(
+                    uid, namespace, claim_name, (data for _, data in observations)
+                )
                 details.extend(
-                    (*claim_details(namespace, claim_name, claim, pv, confirmed), "")
+                    (
+                        *claim_details(
+                            namespace, claim_name, claim, pv, confirmed, mounted_name
+                        ),
+                        "",
+                    )
                 )
             branch = branches
             for label in volume_chain(vol, kind, src, namespace, pv, confirmed):
@@ -327,6 +399,23 @@ def reports(metadata, index, observed, pod):
                     branch = unverified.setdefault(container_mount, {})
                     for host in data["host_aliases"] or [None]:
                         branch["Host Mount: " + output.cell(host)] = {}
+        for (container, path), values in visible.items():
+            if (
+                container in declared_containers
+                or (container, path) in mounts
+                or not path
+            ):
+                continue
+            for data in values:
+                access = "RO" if data["read_only"] else "RW"
+                mount_rows.add(
+                    (
+                        output.cell(container),
+                        MISSING,
+                        output.cell(path),
+                        access + " (visible mount)",
+                    )
+                )
         for branch in volume_branches.values():
             if not branch:
                 branch["Host Mount: " + MISSING] = {}
