@@ -35,8 +35,7 @@ from volatility3.plugins.linux.volatility_k8s.kernel import (
 )
 
 
-# Each switch selects an existing evidence category. With no switches the
-# full report also retains the per-task attribution and FD diagnostics.
+# Each invocation selects exactly one evidence category.
 FEATURES = {
     "get_pods": (
         "workload_attribution",
@@ -106,7 +105,7 @@ REPORT_TITLES = {
 
 
 class VolatilityK8s(interfaces.plugins.PluginInterface):
-    """Recover Kubernetes workload evidence. Choose one feature flag or omit flags for the full report."""
+    """Recover Kubernetes workload evidence. Choose exactly one feature flag."""
 
     _required_framework_version = (2, 13, 0)
     _version = (0, 17, 0)
@@ -145,7 +144,7 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
             ),
         ]
 
-    def _rows(self, items=ALL_ITEMS):
+    def _rows(self, items):
         kernel = self.context.modules[self.config["kernel"]]
         tasks = pslist.PsList.list_tasks(self.context, self.config["kernel"])
         index = workload_index.build(self.context, tasks)
@@ -299,16 +298,13 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
 
     def run(self) -> renderers.TreeGrid:
         items = {item for flag, (item, _) in FEATURES.items() if self.config.get(flag)}
-        if len(items) > 1:
-            message = "Select only one feature option, or omit feature options for the full report."
+        if len(items) != 1:
+            message = "Select exactly one feature option."
             logging.getLogger(__name__).error(message)
             raise exceptions.PluginRequirementException(message)
-        pod = self.config.get("pod")
         if items == {"workload_attribution"}:
             return output.pod_grid(self._rows(items))
-        if len(items) == 1 and (column := REPORT_TITLES.get(next(iter(items)))):
-            return renderers.TreeGrid(
-                [(column, str)],
-                ((0, (report,)) for report in self._rows(items)),
-            )
-        return output.tree_grid(self._rows(items or ALL_ITEMS), pod)
+        return renderers.TreeGrid(
+            [(REPORT_TITLES[next(iter(items))], str)],
+            ((0, (report,)) for report in self._rows(items)),
+        )

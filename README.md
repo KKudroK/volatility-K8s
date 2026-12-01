@@ -2,11 +2,11 @@
 A single Volatility 3 plugin for memory forensics of Kubernetes.
 
 
-Omit feature options to run all 12 features, or select exactly one feature option.
-Multiple feature options in one invocation are rejected.
+Select exactly one of the 12 feature options for each invocation.
+Omitting feature options or selecting multiple features is rejected.
 
 ```sh
-vol -p ./plugins -f worker.lime volatility-k8s
+vol -p ./plugins -f worker.lime volatility-k8s --get-pods
 vol -p ./plugins -f worker.lime volatility-k8s --pod-network
 ```
 
