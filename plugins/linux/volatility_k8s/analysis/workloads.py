@@ -735,6 +735,40 @@ class Metadata:
                     comm.text_value,
                 )
 
+    def image_observations(self, uid, cid):
+        matches = []
+        objects = self.observations.get(uid) or [self.pods.get(uid, {})]
+        for obj in objects:
+            if obj.get("_historical") or obj.get("metadata", {}).get("uid") != uid:
+                continue
+            spec = obj.get("spec") or obj.get("_inspection_spec") or {}
+            status = obj.get("status") or {}
+            for group, key in (
+                ("containers", "containerStatuses"),
+                ("initContainers", "initContainerStatuses"),
+                ("ephemeralContainers", "ephemeralContainerStatuses"),
+            ):
+                for current in status.get(key) or ():
+                    if full_cid(current.get("containerID")) != cid:
+                        continue
+                    containers = [
+                        c
+                        for c in spec.get(group) or ()
+                        if c.get("name") == current.get("name")
+                    ]
+                    configured = (
+                        containers[0].get("image") if len(containers) == 1 else None
+                    )
+                    image = configured or current.get("image")
+                    if isinstance(image, str) and image:
+                        matches.append((obj, image))
+        if matches:
+            return [
+                (value, obj.get("_location", "Pod record"))
+                for obj, value in latest_matches(matches)
+            ]
+        return self.images.get((uid, cid), ())
+
     def rows(self, index, items=None, *, include_security=True):
         details = items is None or "pod_details" in items
         security = include_security and (
@@ -803,15 +837,16 @@ class Metadata:
                     )
         if not details:
             return
-        for (uid, cid), observations in sorted(self.images.items()):
-            if cid not in owners[uid]:
+        for uid, cid in sorted(pids):
+            observations = self.image_observations(uid, cid)
+            if not observations:
                 continue
             values = {value for value, _ in observations}
             yield evidence(
                 uid,
                 "container_image",
                 next(iter(values)) if len(values) == 1 else None,
-                "OCI config.json",
+                "Pod spec/status or OCI config.json",
                 "; ".join(location for _, location in observations),
                 cid,
                 status="observed" if len(values) == 1 else "unknown",
