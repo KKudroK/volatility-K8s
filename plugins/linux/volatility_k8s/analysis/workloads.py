@@ -436,7 +436,21 @@ def status_rows(uid, active, observations):
             status="unknown",
             reason="UID-linked status patch has no resourceVersion",
         )
-    selected = latest_matches(direct or ready_matches, ready=True)
+    direct_latest = latest_matches(direct, ready=True)
+    all_latest = latest_matches(ready_matches, ready=True)
+    if direct_latest:
+        direct_times = [t for obj, _ in direct_latest if (t := ready_time(obj))]
+        all_times = [t for obj, _ in all_latest if (t := ready_time(obj))]
+        direct_high = max((rank(obj) for obj, _ in direct_latest), default=-1)
+        all_high = max((rank(obj) for obj, _ in all_latest), default=-1)
+        if (all_times and (not direct_times or max(all_times) > max(direct_times))) or (
+            direct_high < 0 and all_high >= 0 and not direct_times
+        ):
+            selected = all_latest
+        else:
+            selected = direct_latest
+    else:
+        selected = all_latest
     values = {r for _, r in selected if r}
     if len(values) == 1:
         ready = next(iter(values))
@@ -896,6 +910,24 @@ class Metadata:
             if containerd.valid_image_ref(v)
         ]
         if not matches:
+            if len({v for v, _ in runtime}) > 1:
+                oci = [
+                    item
+                    for item in runtime
+                    if item[1].startswith(("OCI config.json", "CRI-O OCI config.json"))
+                ]
+                if len({v for v, _ in oci}) == 1:
+                    return oci
+                named = [item for item in runtime if not item[0].startswith("sha256:")]
+                if len({v for v, _ in named}) == 1:
+                    return named
+                user_spec = [
+                    item
+                    for item in named
+                    if "Config.image.user_specified_image" in item[1]
+                ]
+                if len({v for v, _ in user_spec}) == 1:
+                    return user_spec
             return runtime
         observations = list(
             dict.fromkeys((v, o.get("_location", "Pod record")) for o, v in matches)

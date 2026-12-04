@@ -1138,3 +1138,46 @@ def test_etcd_scan_filters_unanchored_historical_pods_and_services(monkeypatch):
     assert UID in metadata.pods
     assert ghost_uid not in metadata.pods
     assert metadata.services == []
+
+
+def test_runtime_image_fallback_prefers_oci_and_named_over_cri_digest():
+    metadata = w.Metadata()
+    metadata.images[UID, CID] = [
+        (
+            "registry.k8s.io/kube-apiserver:v1.32.13",
+            "OCI config.json, io.kubernetes.cri.image-name, /p",
+        ),
+        (
+            "sha256:" + "a" * 64,
+            "containerd CRI v1, Metadata.ImageRef, containerd PID 1",
+        ),
+    ]
+    assert [v for v, _ in metadata.image_observations(UID, CID)] == [
+        "registry.k8s.io/kube-apiserver:v1.32.13"
+    ]
+    metadata2 = w.Metadata()
+    metadata2.images[UID, CID] = [
+        (
+            "registry.k8s.io/etcd:3.5.24-0",
+            "containerd CRI v1, Config.image.user_specified_image, p",
+        ),
+        ("sha256:" + "b" * 64, "containerd CRI v1, Metadata.ImageRef, p"),
+    ]
+    assert [v for v, _ in metadata2.image_observations(UID, CID)] == [
+        "registry.k8s.io/etcd:3.5.24-0"
+    ]
+
+
+def test_newer_versioned_ready_supersedes_older_startup_kubelet_patch():
+    startup_patch = pod(
+        ready=False, src="kubelet status patch", stamp="2026-12-04T01:00:00Z"
+    )
+    newer_api = pod(
+        13683,
+        ready=True,
+        src="kube-apiserver runtime.Unknown",
+        stamp="2026-12-04T01:00:15Z",
+    )
+    row = row_ready([startup_patch, newer_api])
+    assert row.text_value == "True"
+    assert row.source == newer_api["_source"]
