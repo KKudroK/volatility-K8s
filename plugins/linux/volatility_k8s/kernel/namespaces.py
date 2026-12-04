@@ -1,6 +1,6 @@
 """Compare observed namespace identities within one dump and namespace kind."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 from volatility3.plugins.linux.volatility_k8s import kernel
 
@@ -74,6 +74,10 @@ def rows(vmlinux, index):
                 peers[(row.field, row.integer_value)].setdefault(
                     (record.owner.uid, record.owner.cid), row.location
                 )
+    groups = {}
+    for key, holders in peers.items():
+        # Sort once per namespace. Keep only enough examples to exclude oneself.
+        groups[key] = (Counter(uid for uid, _ in holders), sorted(holders)[:5])
     for address, values in observed.items():
         record = index[address]
         for row in values:
@@ -99,13 +103,18 @@ def rows(vmlinux, index):
                 )
             if row.status == "observed" and record.owner.status == "workload":
                 holders = peers[(row.field, row.integer_value)]
-                for (uid, cid), peer_location in sorted(holders.items()):
-                    if (uid, cid) == (record.owner.uid, record.owner.cid):
-                        continue
-                    yield record.row(
-                        row.item,
-                        f"{row.field}.shared_with",
-                        f"{uid}/{cid}",
-                        row.source,
-                        f"{row.location}, peer: {peer_location}",
-                    )
+                if len(holders) <= 1:
+                    continue
+                own = record.owner.uid, record.owner.cid
+                pods, sample = groups[row.field, row.integer_value]
+                examples = [peer for peer in sample if peer != own][:4]
+                detail = ", ".join(f"{uid}/{cid}" for uid, cid in examples)
+                yield record.row(
+                    row.item,
+                    f"{row.field}.shared_with",
+                    detail,
+                    row.source,
+                    f"{row.location}, {len(holders) - 1} other containers, "
+                    f"{len(holders) - pods[own[0]]} in {len(pods) - 1} other pods; "
+                    f"representative peer: {holders[examples[0]]}",
+                )

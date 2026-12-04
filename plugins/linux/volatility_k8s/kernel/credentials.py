@@ -80,16 +80,19 @@ def _namespace_rows(record, ids, module):
     initial = _is_initial_namespace(namespace, module)
     for kind in ("uid", "gid"):
         extents = ()
+        error = None
         if namespace is not None and not initial:
             try:
                 extents = _id_map_extents(getattr(namespace, kind + "_map"), module)
-            except (KeyError, TypeError, *kernel.READ_ERRORS):
-                pass
+            except (KeyError, TypeError, *kernel.READ_ERRORS) as exc:
+                error = kernel.failure_reason(exc)
         for field in ID_FIELDS:
             if not field.endswith(kind):
                 continue
 
             def convert(field=field):
+                if error:
+                    raise ValueError(error)
                 host = ids.get(field)
                 if host is None or not 0 <= host < ID_LIMIT:
                     return None
@@ -130,7 +133,7 @@ def seccomp_filter(task):
     mode = int(seccomp.mode)
     count = getattr(seccomp, "filter_count", None)
     if count is not None:
-        attached = int(count.counter)
+        attached = int(getattr(count, "counter", count))
         if attached < 0 or (attached > 0) != (mode == 2):
             raise ValueError("seccomp filter count contradicts mode")
     if mode in (0, 1) and not seccomp.filter:
@@ -196,6 +199,34 @@ def rows(record, modules=None):
         record.location,
         lambda: seccomp_filter(task),
     )
+    try:
+        count = getattr(task.seccomp, "filter_count", None)
+    except kernel.READ_ERRORS as exc:
+        yield record.row(
+            item,
+            "seccomp_filter_count",
+            None,
+            "task.seccomp.filter_count",
+            record.location,
+            "unreadable",
+            kernel.failure_reason(exc),
+        )
+    else:
+        if count is not None:
+
+            def filter_count():
+                value = int(getattr(count, "counter", count))
+                if value < 0:
+                    raise ValueError("negative seccomp filter count")
+                return value
+
+            yield record.read(
+                item,
+                "seccomp_filter_count",
+                "task.seccomp.filter_count",
+                record.location,
+                filter_count,
+            )
     if modules is not None:
         for name, field in (
             ("apparmor", "apparmor_profile"),

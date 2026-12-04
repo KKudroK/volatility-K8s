@@ -90,6 +90,16 @@ class SecurityModules:
         for i in range(n):
             p = self.at("aa_profile", self.pointer_at(label.vec.vol.offset, i))
             name = self.string(p.base.hname)
+            if name != "unconfined":
+                try:
+                    mode = int(p.mode) if p.has_member("mode") else 0
+                except kernel.READ_ERRORS:
+                    mode = 0
+                suffix = {1: "complain", 2: "kill", 3: "unconfined", 4: "user"}.get(
+                    mode
+                )
+                if suffix:
+                    name += f" ({suffix})"
             if not p.ns:
                 raise ValueError("missing AppArmor policy namespace")
             if int(p.ns.level) and previous_ns != int(p.ns):
@@ -145,8 +155,18 @@ class SecurityModules:
         if int(state.initialized) != 1 or not state.policy or not state.policy.sidtab:
             raise ValueError("SELinux policy unavailable")
         entry = self.sid_entry(state.policy.sidtab, sid)
-        if int(entry.context.len):
-            raise ValueError("unmapped security context")
+        size = int(entry.context.len)
+        if size:
+            if not 1 < size <= 1 << 20 or not entry.context.str:
+                raise ValueError("invalid unmapped security context extent")
+            layer = self.module.context.layers[self.module.layer_name]
+            raw = layer.read(int(entry.context.str), size)
+            if len(raw) != size or not raw.endswith(b"\0"):
+                raise ValueError("incomplete unmapped security context")
+            text = raw[:-1].decode()
+            if not text.isprintable():
+                raise ValueError("invalid unmapped security context")
+            return f"{text} (unmapped)"
         # The optional SID-to-string cache is bound to its owning table entry.
         try:
             cache = entry.cache

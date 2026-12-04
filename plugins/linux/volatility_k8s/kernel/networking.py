@@ -48,14 +48,20 @@ def _checked_list(head, subtype, member, mask):
     expected = int(head.next) & mask
     consistent = True
     for obj in head.to_list(subtype, member):
-        yield obj
         link = getattr(obj, member)
         address = link.vol.offset & mask
+        following = int(link.next) & mask
         try:
-            consistent &= address == expected and int(link.prev) & mask == previous
+            valid = address == expected and int(link.prev) & mask == previous
+            if following == anchor:
+                valid &= int(head.prev) & mask == address
         except kernel.READ_ERRORS:
+            valid = False
+        if valid:
+            yield obj
+        else:
             consistent = False
-        expected, previous = int(link.next) & mask, address
+        expected, previous = following, address
     if not consistent or expected != anchor or int(head.prev) & mask != previous:
         raise ValueError(f"List links do not close consistently at {anchor:#x}")
 
@@ -91,7 +97,12 @@ def _addresses(device, table, mask, issues):
                 )
             )
             for address in entries:
-                if int(getattr(address, owner)) & mask != int(pointer) & mask:
+                owner_address = _read(
+                    issues, field_name, lambda: int(getattr(address, owner)) & mask
+                )
+                if owner_address is None:
+                    continue
+                if owner_address != int(pointer) & mask:
                     issues[field_name] = "IP address points to a different IP device"
                     continue
                 value = _read(
@@ -255,7 +266,10 @@ def collect(context, vmlinux, index, *, details=False):
                 owner = _read(
                     dev_issues, "nd_net", lambda: _namespace_address(device, mask)
                 )
-                if owner is not None and owner != address:
+                if owner is None:
+                    issues[f"net_device {dev_addr:#x}"] = dev_issues["nd_net"]
+                    continue
+                if owner != address:
                     issues[f"net_device {dev_addr:#x}"] = (
                         "dev_base_head conflicts with nd_net"
                     )

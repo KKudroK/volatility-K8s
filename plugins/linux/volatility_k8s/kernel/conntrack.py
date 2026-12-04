@@ -168,7 +168,7 @@ def _tuple(layer, value, direction):
         raise ValueError("conntrack tuple direction disagrees with tuplehash slot")
     family = {2: 4, 10: 6}.get(int(value.src.l3num))
     protocol = int(value.dst.protonum)
-    if family is None or protocol not in (6, 17):
+    if family is None or protocol not in (6, 17, 132):
         return None
     size = 4 if family == 4 else 16
     return (
@@ -239,7 +239,7 @@ def _record(module, layer, address, zones_disabled):
 
 
 def collect(context, module):
-    """Return TCP/UDP observations and any limit on table enumeration."""
+    """Return TCP/UDP/SCTP observations and any limit on table enumeration."""
     layer = context.layers[module.layer_name]
     mask = layer.address_mask
     records = []
@@ -284,7 +284,7 @@ def collect(context, module):
             ):
                 walked += 1
                 if walked > _MAX_WALKED_NODES:
-                    return records, "nf_conntrack hash node limit reached"
+                    break
                 try:
                     hash_address = address - hash_node
                     if not _in_range(hash_address, hash_type.size, mask):
@@ -319,8 +319,14 @@ def collect(context, module):
         if bucket_error:
             incomplete_buckets += 1
             limitation = limitation or f"bucket {bucket}: {bucket_error}"
+        if walked > _MAX_WALKED_NODES:
+            break
     if limitation:
         limitation = (
             f"{incomplete_buckets} incomplete nf_conntrack buckets. First {limitation}"
+        )
+    if walked > _MAX_WALKED_NODES:
+        limitation = "; ".join(
+            filter(None, (limitation, "nf_conntrack hash node limit reached"))
         )
     return records, limitation

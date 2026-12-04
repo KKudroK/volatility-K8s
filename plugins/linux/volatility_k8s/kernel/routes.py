@@ -67,18 +67,23 @@ class Reader:
             previous, link = link + next_offset, int(node.next) & self.mask
 
     def tables(self, netns, ipv6):
-        ipv = netns.ipv6 if ipv6 else netns.ipv4
-        address = int(ipv.fib_table_hash)
-        if not address:
+        try:
+            ipv = netns.ipv6 if ipv6 else netns.ipv4
+            address = int(ipv.fib_table_hash)
+            if not address:
+                return
+            rules = "fib6_rules_ops" if ipv6 else "rules_ops"
+            count = 256 if ipv.has_member(rules) else 1 if ipv6 else 2
+            step = self.module.get_type("hlist_head").size
+            typename, member, id_field = (
+                ("fib6_table", "tb6_hlist", "tb6_id")
+                if ipv6
+                else ("fib_table", "tb_hlist", "tb_id")
+            )
+        except kernel.READ_ERRORS as exc:
+            family = "IPv6" if ipv6 else "IPv4"
+            self.errors.add(f"{family} table header: {kernel.failure_reason(exc)}")
             return
-        rules = "fib6_rules_ops" if ipv6 else "rules_ops"
-        count = 256 if ipv.has_member(rules) else 1 if ipv6 else 2
-        step = self.module.get_type("hlist_head").size
-        typename, member, id_field = (
-            ("fib6_table", "tb6_hlist", "tb6_id")
-            if ipv6
-            else ("fib_table", "tb_hlist", "tb_id")
-        )
         for i in range(count):
             try:
                 head = self.obj("hlist_head", address + i * step)

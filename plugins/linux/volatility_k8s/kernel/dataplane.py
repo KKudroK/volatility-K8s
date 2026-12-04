@@ -1,13 +1,18 @@
 """Recover resident Service forwarding objects rooted in kernel inventories."""
 
 from ipaddress import ip_address
+from functools import lru_cache
 from itertools import islice
 import re
 from typing import NamedTuple, Optional
 
 from volatility3.framework.objects import utility
 from volatility3.plugins.linux.volatility_k8s import kernel
-from volatility3.plugins.linux.volatility_k8s.kernel import conntrack, overlay
+from volatility3.plugins.linux.volatility_k8s.kernel import (
+    conntrack,
+    networking,
+    overlay,
+)
 
 
 NFT_MEMBERS = {
@@ -39,6 +44,8 @@ SERVICE_CHAINS = {
     "KUBE-NODEPORTS",
     "KUBE-EXTERNAL-SERVICES",
     "KUBE-POSTROUTING",
+    "KUBE-FIREWALL",
+    "KUBE-PROXY-FIREWALL",
     "KUBE-SVC",
     "KUBE-SEP",
 }
@@ -68,6 +75,7 @@ class Reader:
         self.module = module
         self.layer = context.layers[module.layer_name]
         self.mask = self.layer.address_mask
+        self.issues = set()
         self.pointer_size = module.get_type("pointer").size
 
     def symbol(self, owner, name):
@@ -120,6 +128,10 @@ class Reader:
             seen.add(current)
             yield current - offset
             prev, current = current, self.pointer(current)
+        if current == head:
+            if head_prev != prev:
+                raise ValueError("kernel list tail backlink mismatch")
+            return
         raise ValueError("kernel list exceeds inspection limit")
 
     def generic(self, net, owner, symbol):
@@ -192,7 +204,203 @@ def filter_rule(reader, rp, fields, xt):
         return comments.pop()
 
 
-def nftables(reader, net):
+def nft_field(reader, address, offset):
+    if isinstance(offset, tuple):
+        bit, width = offset
+        if not 0 < width <= 32:
+            raise ValueError("invalid nftables bitfield")
+        data = reader.layer.read(address + bit // 8, (bit % 8 + width + 7) // 8)
+        return (int.from_bytes(data, "little") >> (bit % 8)) & ((1 << width) - 1)
+    return reader.number(address + offset, "unsigned char")
+
+
+NFT_MAP_FIELDS = {
+    "nft_table": ("family",),
+    "nft_set": ("ops", "data", "flags", "dead", "genmask", "dtype", "klen", "dlen"),
+    "nft_set_type": ("ops",),
+    "nft_set_ext": ("genmask", "offset", "data"),
+    "nft_verdict": ("code", "chain"),
+}
+NFT_BACKENDS = {
+    "rhash": {
+        "nft_rhash": ("ht",),
+        "nft_rhash_elem": ("node", "ext"),
+        "rhashtable": ("tbl",),
+        "bucket_table": ("size", "nest", "buckets", "future_tbl"),
+        "rhash_head": ("next",),
+    },
+    "hash": {
+        "nft_hash": ("buckets", "table"),
+        "nft_hash_elem": ("node", "ext"),
+        "hlist_node": ("next", "pprev"),
+    },
+}
+
+
+def nft_extensions(reader, sp, fields):
+    """Follow the backend selected by set->ops, never infer it from key bytes."""
+    obj = fields["nft_set"]
+    ops = reader.pointer(sp + obj["ops"])
+    for backend, members in NFT_BACKENDS.items():
+        try:
+            expected = reader.symbol("nf_tables", f"nft_set_{backend}_type")
+        except (*kernel.READ_ERRORS, KeyError):
+            continue
+        if ops == expected + fields["nft_set_type"]["ops"]:
+            break
+    else:
+        raise ValueError("unsupported or unavailable nft_set operations")
+    layout = overlay.layout(reader.module, "nf_tables", members)
+    if not layout:
+        raise ValueError(f"unavailable nft_{backend} layout")
+    private = sp + obj["data"]
+    rhash = backend == "rhash"
+    elem = layout[f"nft_{backend}_elem"]
+    if rhash:
+        tbl = reader.pointer(
+            private + layout["nft_rhash"]["ht"] + layout["rhashtable"]["tbl"]
+        )
+        bucket = layout["bucket_table"]
+        if (
+            not tbl
+            or reader.number(tbl + bucket["nest"], "unsigned int")
+            or reader.pointer(tbl + bucket["future_tbl"])
+        ):
+            raise ValueError("missing, nested or resizing nft rhashtable")
+        count = reader.number(tbl + bucket["size"], "unsigned int")
+        start = tbl + bucket["buckets"]
+        node = layout["rhash_head"]
+    else:
+        count = reader.number(private + layout["nft_hash"]["buckets"], "unsigned int")
+        start = private + layout["nft_hash"]["table"]
+        node = layout["hlist_node"]
+    if not 0 < count <= 65536 or count & (count - 1):
+        raise ValueError("invalid nft hash bucket count")
+
+    seen = set()
+    for i in range(count):
+        head = previous = start + i * reader.pointer_size
+        try:
+            current = reader.pointer(head)
+            if rhash and current & 1:
+                raise ValueError("locked nft rhashtable bucket")
+            pending = []
+            while current and not (rhash and current & 1):
+                if (
+                    current <= elem["node"]
+                    or current % reader.pointer_size
+                    or current in seen
+                ):
+                    raise ValueError("invalid nft hash chain")
+                if len(seen) >= 65536:
+                    raise ValueError("nft hash element limit")
+                if not rhash and reader.pointer(current + node["pprev"]) != previous:
+                    raise ValueError("nft hash backlink mismatch")
+                seen.add(current)
+                pending.append(current - elem["node"] + elem["ext"])
+                previous = current + node["next"]
+                current = reader.pointer(previous)
+            if rhash and pending and current != (head | 1):
+                raise ValueError("nft hash terminator mismatch")
+            yield from pending
+        except kernel.READ_ERRORS as exc:
+            reader.issues.add(f"nft {backend}: {kernel.failure_reason(exc)}")
+
+
+def node_frontends(reader, net, frontends):
+    """The caller's index also contains ClusterIPs with possibly identical ports."""
+    local = set()
+    table = reader.module.symbol_table_name
+    for dev in networking._checked_list(
+        net.dev_base_head, table + "!net_device", "dev_list", reader.mask
+    ):
+        if (
+            networking._namespace_address(dev, reader.mask)
+            == net.vol.offset & reader.mask
+        ):
+            local.update(
+                ip_address(a)
+                for a in networking._addresses(dev, table, reader.mask, {})
+            )
+    return [f for f in frontends if f[0] in local]
+
+
+def nft_map_rules(reader, table, sp, label, chains, frontends, generation=3):
+    fields = overlay.layout(reader.module, "nf_tables", NFT_MAP_FIELDS, bitfields=True)
+    if not fields:
+        raise ValueError("nft verdict map layouts unavailable")
+    family = nft_field(reader, table, fields["nft_table"]["family"])
+    obj = fields["nft_set"]
+    flags = nft_field(reader, sp, obj["flags"])
+    if family not in (2, 10) or not flags & 8 or flags & (4 | 16 | 64):
+        return
+    if nft_field(reader, sp, obj["dead"]) or (
+        nft_field(reader, sp, obj["genmask"]) & generation
+    ):
+        return
+    size = 4 if family == 2 else 16
+    nodeport = label == "no-endpoint-nodeports"
+    klen = reader.number(sp + obj["klen"], "unsigned char")
+    dlen = reader.number(sp + obj["dlen"], "unsigned char")
+    verdict = fields["nft_verdict"]
+    if (
+        reader.number(sp + obj["dtype"], "unsigned int") != 0xFFFFFF00
+        or klen != (0 if nodeport else size) + 8
+        or dlen != verdict["chain"] + reader.pointer_size
+    ):
+        return
+    layout = fields["nft_set_ext"]
+    for ext in nft_extensions(reader, sp, fields):
+        try:
+            # Bits 0/1 exclude generations; higher bits include the dead flag.
+            if reader.number(ext + layout["genmask"], "unsigned char") & (
+                0xFC | generation
+            ):
+                continue
+            offsets = reader.layer.read(ext + layout["offset"], 3)
+            key, data = offsets[0], offsets[2]  # NFT_SET_EXT_KEY and NFT_SET_EXT_DATA
+            if not (layout["data"] <= key and key + klen <= data):
+                continue
+            raw = reader.layer.read(ext + key, klen)
+            if len(raw) != klen or any(raw[-7:-4]) or any(raw[-2:]):
+                continue
+            proto = {6: "TCP", 17: "UDP", 132: "SCTP"}.get(raw[-8])
+            port = int.from_bytes(raw[-4:-2], "big")
+            if not proto or not port:
+                continue
+            code = reader.number(ext + data + verdict["code"], "int")
+            if code == 0:
+                action = "drop"
+            elif code in (-3, -4):
+                chain = chains.get(reader.pointer(ext + data + verdict["chain"]))
+                if not chain:
+                    continue
+                action = ("jump " if code == -3 else "goto ") + chain
+            else:
+                continue
+            if nodeport:
+                matches = [
+                    f
+                    for f in frontends()
+                    if f[1:] == (port, proto)
+                    and f[0].version == (4 if family == 2 else 6)
+                ]
+            else:
+                matches = [(ip_address(raw[:-8]), port, proto)]
+            for frontend in matches:
+                yield Evidence(
+                    "Kernel Service Rule",
+                    f"nftables {'ip' if family == 2 else 'ip6'} kube-proxy/{label}, "
+                    f"{frontend[0]}:{port}/{proto} -> {action}",
+                    "nftables",
+                    chain=label,
+                    frontend=frontend,
+                )
+        except kernel.READ_ERRORS as exc:
+            reader.issues.add(f"nft {label}: {kernel.failure_reason(exc)}")
+
+
+def nftables(reader, net, frontends=None):
     fields = overlay.layout(reader.module, "nf_tables", NFT_MEMBERS)
     if not fields:
         raise ValueError("nftables layouts unavailable in ISF/BTF")
@@ -214,15 +422,29 @@ def nftables(reader, net):
     table, chain, rule, nft_set = (
         fields[t] for t in ("nft_table", "nft_chain", "nft_rule", "nft_set")
     )
+
+    try:
+        cursor = int(net.nft.gencursor)
+        generation = 1 << cursor if cursor in (0, 1) else 3
+    except kernel.READ_ERRORS:
+        generation = 3
+
+    @lru_cache(maxsize=1)
+    def nodeports():
+        return node_frontends(reader, net, frontends) if frontends else ()
+
     for ptr in reader.linked(root + fields["nftables_pernet"]["tables"], table["list"]):
         name = reader.text(reader.pointer(ptr + table["name"]))
         native = name == "kube-proxy"
+        chains = {}
         for cp in reader.linked(ptr + table["chains"], chain["list"]):
             label = reader.text(reader.pointer(cp + chain["name"]))
             if not native and not iptables_chain(label):
                 continue
             if reader.pointer(cp + chain["table"]) != ptr:
                 continue
+            if label:
+                chains[cp] = label
             mode = "nftables" if native else ("iptables" if name == "nat" else None)
             yield Evidence(
                 "Kernel Service Chain",
@@ -266,8 +488,44 @@ def nftables(reader, net):
                             "nftables",
                         )
 
+                        if label in ("no-endpoint-services", "no-endpoint-nodeports"):
+                            try:
+                                yield from nft_map_rules(
+                                    reader,
+                                    ptr,
+                                    sp,
+                                    label,
+                                    chains,
+                                    nodeports,
+                                    generation,
+                                )
+                            except (*kernel.READ_ERRORS, KeyError) as exc:
+                                reader.issues.add(
+                                    f"nft {label}: {kernel.failure_reason(exc)}"
+                                )
 
-def legacy_rules(reader, base, limit, count, fields, target):
+
+def legacy_comment(reader, position, end, layout):
+    """Walk installed xt_entry_match records up to this entry's target."""
+    comments = []
+    while position < end:
+        size = reader.number(position + layout["u"], "unsigned short")
+        if size < layout["data"] or position + size > end or size % reader.pointer_size:
+            raise ValueError("invalid xtables match extent")
+        op = reader.pointer(position + layout["u"] + reader.pointer_size)
+        if (
+            op
+            and reader.text(op + layout["name"], 29) == "comment"
+            and size >= layout["data"] + 256
+        ):
+            comment = reader.text(position + layout["data"], 256)
+            if comment:
+                comments.append(comment)
+        position += size
+    return ", ".join(comments)
+
+
+def legacy_rules(reader, base, limit, count, fields, target, match=None):
     """Read chain markers in the kernel's installed xtables entry stream."""
     table_end = base + limit
     position, chain = base, None
@@ -275,7 +533,7 @@ def legacy_rules(reader, base, limit, count, fields, target):
         offset = reader.number(position + fields["target_offset"], "unsigned short")
         size = reader.number(position + fields["next_offset"], "unsigned short")
         if (
-            offset < max(fields.values()) + 2
+            offset < max(fields["target_offset"], fields["next_offset"]) + 2
             or size <= offset
             or position + size > table_end
             or offset + target["data"] > size
@@ -287,9 +545,25 @@ def legacy_rules(reader, base, limit, count, fields, target):
         if name == "ERROR" and offset + target["data"] + 30 <= size:
             chain = reader.text(at + target["data"], 30)
             if iptables_chain(chain):
-                yield chain, "chain marker", position
+                yield chain, "chain marker", position, None
         elif chain and iptables_chain(chain):
-            yield chain, name or "target unavailable", position
+            action = name or "target unavailable"
+            if op and not name and offset + target["data"] + 4 <= size:
+                # The xt_standard_target has an empty name and a signed verdict.
+                if reader.layer.read(op + target["name"], 1) == b"\0":
+                    code = reader.number(at + target["data"], "int")
+                    action = {-1: "DROP", -2: "ACCEPT", -5: "RETURN"}.get(code, action)
+                    if 0 < code < limit:
+                        action = f"jump to entry offset {code}"
+            comment = None
+            if match and fields["elems"] <= offset:
+                try:
+                    comment = legacy_comment(
+                        reader, position + fields["elems"], at, match
+                    )
+                except kernel.READ_ERRORS as exc:
+                    reader.issues.add(f"xtables comment: {kernel.failure_reason(exc)}")
+            yield chain, action, position, comment
         position += size
 
 
@@ -311,6 +585,23 @@ def xtables(reader, net):
             "x_tables",
             {"xt_entry_target": ("u", "data"), "xt_target": ("name",)},
         )
+        matches = overlay.layout(
+            reader.module,
+            "x_tables",
+            {"xt_entry_match": ("u", "data"), "xt_match": ("name",)},
+        )
+        match = None
+        if matches and field_table:
+            start = overlay.layout(
+                reader.module,
+                "ip_tables" if family == 2 else "ip6_tables",
+                {key: ("elems",)},
+            )
+            if start:
+                field_table[key].update(start[key])
+                match = dict(
+                    matches["xt_entry_match"], name=matches["xt_match"]["name"]
+                )
         if not field_table or not target:
             continue
         xt_target = {
@@ -332,21 +623,32 @@ def xtables(reader, net):
             size = reader.number(private + info["size"], "unsigned int")
             count = reader.number(private + info["number"], "unsigned int")
             if 0 < size <= 64 << 20 and 0 < count <= 262144:
-                for chain, action, _ in legacy_rules(
+                for chain, action, _, comment in legacy_rules(
                     reader,
                     private + info["entries"],
                     size,
                     count,
                     field_table[key],
                     xt_target,
+                    match if name == "filter" else None,
                 ):
                     yield Evidence(
                         "Kernel Service Chain"
                         if action == "chain marker"
                         else "Kernel Service Rule",
-                        f"iptables {'IPv4' if family == 2 else 'IPv6'} {name}/{chain}, {action}",
-                        "iptables" if name == "nat" else None,
+                        f"iptables {'IPv4' if family == 2 else 'IPv6'} {name}/{chain}, {action}"
+                        + (f", {comment}" if comment else ""),
+                        "iptables"
+                        if name == "nat" or (comment and action in ("REJECT", "DROP"))
+                        else None,
                         chain,
+                        service_port_name=(
+                            comment[: -len(" has no endpoints")]
+                            if comment
+                            and comment.endswith(" has no endpoints")
+                            and action in ("REJECT", "DROP")
+                            else None
+                        ),
                     )
 
 
@@ -363,47 +665,67 @@ def virtual_servers(reader, net, frontends):
     size = reader.module.get_type("hlist_head").size
     for bucket in range(256):
         head = base + bucket * size
-        prev, node, visited = head, reader.pointer(head), set()
-        while (
-            node
-            and node > service["s_list"]
-            and node not in visited
-            and len(visited) < 4096
+        try:
+            for ptr in ipvs_bucket(reader, head, service["s_list"]):
+                try:
+                    if reader.pointer(ptr + service["ipvs"]) == ipvs:
+                        yield from ipvs_service(reader, ptr, service, dest)
+                except kernel.READ_ERRORS as exc:
+                    reader.issues.add(
+                        f"IPVS service {ptr:#x}: {kernel.failure_reason(exc)}"
+                    )
+        except kernel.READ_ERRORS as exc:
+            reader.issues.add(f"IPVS bucket {bucket}: {kernel.failure_reason(exc)}")
+
+
+def ipvs_bucket(reader, head, offset):
+    prev, node = head, reader.pointer(head)
+    seen = set()
+    while node:
+        if (
+            node <= offset
+            or node in seen
+            or len(seen) >= 4096
+            or node % reader.pointer_size
         ):
-            if reader.pointer(node + reader.pointer_size) != prev:
-                break
-            visited.add(node)
-            ptr = node - service["s_list"]
-            prev, node = node, reader.pointer(node)
-            if reader.pointer(ptr + service["ipvs"]) != ipvs:
+            raise ValueError("invalid IPVS bucket link")
+        if reader.pointer(node + reader.pointer_size) != prev:
+            raise ValueError("IPVS bucket backlink mismatch")
+        seen.add(node)
+        yield node - offset
+        prev, node = node, reader.pointer(node)
+
+
+def ipvs_service(reader, ptr, service, dest):
+    endpoint = reader.endpoint(ptr, service)
+    protocol = {6: "TCP", 17: "UDP", 132: "SCTP"}.get(
+        reader.number(ptr + service["protocol"], "unsigned short")
+    )
+    if not endpoint or not protocol or ip_address(endpoint[0]).is_unspecified:
+        return
+    frontend = ip_address(endpoint[0]), endpoint[1], protocol
+    yield Evidence(
+        "IPVS Virtual Service",
+        f"{endpoint[0]} port {endpoint[1]}/{protocol}, virtual service VA {ptr:#x}",
+        "ipvs",
+        frontend=frontend,
+    )
+    for dp in reader.linked(ptr + service["destinations"], dest["n_list"]):
+        try:
+            if reader.pointer(dp + dest["svc"]) != ptr:
                 continue
-            endpoint = reader.endpoint(ptr, service)
-            protocol = {6: "TCP", 17: "UDP", 132: "SCTP"}.get(
-                reader.number(ptr + service["protocol"], "unsigned short")
-            )
-            if (
-                endpoint
-                and (frontend := (ip_address(endpoint[0]), endpoint[1], protocol))
-                in frontends
-            ):
+            target = reader.endpoint(dp, dest)
+            if target and not ip_address(target[0]).is_unspecified:
                 yield Evidence(
-                    "IPVS Virtual Service",
-                    f"{endpoint[0]} port {endpoint[1]}/{protocol}",
+                    "IPVS Destination",
+                    f"{target[0]} port {target[1]} (for {endpoint[0]}:{endpoint[1]}/{protocol}), "
+                    f"ip_vs_dest VA {dp:#x}, virtual service VA {ptr:#x}",
                     "ipvs",
                     frontend=frontend,
+                    destination=target,
                 )
-                for dp in reader.linked(ptr + service["destinations"], dest["n_list"]):
-                    if reader.pointer(dp + dest["svc"]) != ptr:
-                        continue
-                    target = reader.endpoint(dp, dest)
-                    if target:
-                        yield Evidence(
-                            "IPVS Destination",
-                            f"{target[0]} port {target[1]}, ip_vs_dest VA {dp:#x}, virtual service VA {ptr:#x}",
-                            "ipvs",
-                            frontend=frontend,
-                            destination=target,
-                        )
+        except kernel.READ_ERRORS as exc:
+            reader.issues.add(f"IPVS destination {dp:#x}: {kernel.failure_reason(exc)}")
 
 
 def bpf_maps(module):
@@ -429,7 +751,7 @@ def collect(context, module, host_netns, frontends):
             reader = Reader(context, module)
             net = module.object("net", offset=host_netns, absolute=True)
             scans = (
-                ("nftables", nftables(reader, net)),
+                ("nftables", nftables(reader, net, frontends)),
                 ("iptables", xtables(reader, net)),
                 ("IPVS", virtual_servers(reader, net, frontends)),
             )
@@ -441,6 +763,8 @@ def collect(context, module, host_netns, frontends):
                 evidence.extend(scan)
             except (KeyError, *kernel.READ_ERRORS) as exc:
                 issues.append(f"{label}: {kernel.failure_reason(exc)}")
+        if scans:
+            issues.extend(sorted(reader.issues))
     try:
         evidence.extend(bpf_maps(module))
     except (KeyError, *kernel.READ_ERRORS) as exc:
