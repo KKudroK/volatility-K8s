@@ -1,9 +1,8 @@
 """Execution evidence and FD ownership for one indexed process."""
 
-from volatility3.framework.symbols import linux
 from volatility3.plugins.linux.volatility_k8s.analysis import storage
 from volatility3.plugins.linux.volatility_k8s import kernel
-from volatility3.plugins.linux.volatility_k8s.kernel import tasks
+from volatility3.plugins.linux.volatility_k8s.kernel import tasks, vfs
 
 
 def lineage(context, record):
@@ -34,7 +33,7 @@ def lineage(context, record):
         return
     location = f"{record.location}, mm VA {int(mm):#x}"
     try:
-        path = linux.LinuxUtilities.path_for_file(context, task, mm.exe_file)
+        path = vfs.file_path(task, mm.exe_file)
         yield storage.path_row(record, item, "exe", path, "mm.exe_file", location)
     except kernel.READ_ERRORS as exc:
         yield record.row(

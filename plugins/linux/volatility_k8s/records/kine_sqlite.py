@@ -17,16 +17,6 @@ PREFIXES = {
 }
 
 
-def wal_prefix(content):
-    """Only a contiguous WAL prefix can participate in its rolling checksum."""
-    prefix = bytearray()
-    for offset, data in content.ranges:
-        if offset != len(prefix):
-            break
-        prefix.extend(data)
-    return prefix
-
-
 def checksum(data, state, endian):
     first, second = state
     for x, y in struct.iter_unpack(endian + "II", data):
@@ -48,7 +38,7 @@ def snapshot(db, wal):
         return
     if not wal:
         return db
-    if len(wal) < 32 or len(wal) > MAX_DB:
+    if not 32 <= len(wal) <= MAX_DB or (len(wal) - 32) % (24 + page_size):
         return
     magic, version, ps = struct.unpack_from(">III", wal)
     if magic not in (0x377F0682, 0x377F0683) or version != 3007000 or ps != page_size:
@@ -66,11 +56,11 @@ def snapshot(db, wal):
             or max(page, count) > MAX_DB // ps
             or wal[off + 8 : off + 16] != wal[16:24]
         ):
-            break
+            return
         chunk = wal[off + 24 : off + 24 + ps]
         state = checksum(wal[off : off + 8] + chunk, state, endian)
         if state != struct.unpack_from(">II", wal, off + 16):
-            break
+            return
         pending[page] = chunk
         if count:
             length = count * ps
@@ -102,8 +92,8 @@ def records(db, wal, kinds=PREFIXES):
         path = Path(tmp) / "snapshot.db"
         path.write_bytes(image)
         with closing(sqlite3.connect(path.as_uri() + "?immutable=1", uri=True)) as conn:
-            conn.execute("PRAGMA trusted_schema=OFF")
             try:
+                conn.execute("PRAGMA trusted_schema=OFF")
                 schema = conn.execute(
                     "SELECT sql FROM sqlite_master WHERE type='table' AND name='kine'"
                 ).fetchone()
@@ -116,12 +106,10 @@ def records(db, wal, kinds=PREFIXES):
                     + " OR ".join("name GLOB ?" for _ in prefixes)
                     + " ORDER BY id"
                 )
-                for rev, key, data in conn.execute(sql, prefixes):
-                    if (
-                        isinstance(rev, int)
-                        and isinstance(key, str)
-                        and (data is None or isinstance(data, bytes))
-                    ):
-                        yield rev, key, data
+                # Finish the scan before exposing any row as the latest revision.
+                for rev, key, data in conn.execute(sql, prefixes).fetchall():
+                    if isinstance(rev, int) and isinstance(key, str):
+                        # A newer row with an unreadable value still supersedes its predecessor.
+                        yield rev, key, data if isinstance(data, bytes) else None
             except sqlite3.DatabaseError:
                 return

@@ -13,6 +13,8 @@ from volatility3.plugins.linux.volatility_k8s.records import (
     pod_proto,
 )
 
+from volatility3.plugins.linux.volatility_k8s.records.pod_proto import varint
+
 LIMIT = 512 << 10
 ERRORS = (
     *kernel.READ_ERRORS,
@@ -29,7 +31,6 @@ STATUS_LISTS = {
     "initContainerStatuses": 10,
     "ephemeralContainerStatuses": 13,
 }
-PATCH_MARK = b'{"metadata":{"uid":"'
 TRAILER = b"\x1a\x00\x22\x00"
 
 
@@ -52,17 +53,6 @@ def marker(kind, version=None):
 MARKERS = {marker(kind): kind for kind in (*KINDS, "Event")}
 EVENTS_V1_MARKER = marker("Event", events.GROUP)
 MARKERS[EVENTS_V1_MARKER] = "Event"
-
-
-def varint(data, pos):
-    number = 0
-    for shift in range(0, 70, 7):
-        byte = data[pos]
-        pos += 1
-        number |= (byte & 127) << shift
-        if byte < 128:
-            return number, pos
-    raise ValueError("oversized protobuf varint")
 
 
 def fields(data):
@@ -124,6 +114,7 @@ def parse(kind, data, version=None):
         or (kind != "PersistentVolume" and not meta.get("namespace"))
     ):
         raise ValueError("missing object identity")
+    meta["uid"] = containerd.normalized_uid(meta["uid"])
     obj = {
         "kind": kind,
         "metadata": meta,
@@ -159,6 +150,7 @@ def parse(kind, data, version=None):
         return obj
     if kind == "Pod":
         obj.update(pod_proto.project(root, pod_proto.POD, fields))
+        obj["metadata"]["uid"] = meta["uid"]
         return obj
     spec = sub(root, 2)
     if kind == "PersistentVolumeClaim":
@@ -183,6 +175,7 @@ def parse(kind, data, version=None):
                 {
                     "clusterIP": 3,
                     "type": 4,
+                    "sessionAffinity": 7,
                     "loadBalancerIP": 8,
                     "externalName": 10,
                     "externalTrafficPolicy": 11,
@@ -369,7 +362,7 @@ def go_container_statuses(layer, base_status, field):
                 containerd.FULL_ID,
                 cid.partition("://")[2],
             )
-            or restart < 0
+            or not 0 <= restart <= 1_000_000
             or ready > 1
         ):
             raise ValueError("invalid Go container status")
@@ -454,12 +447,18 @@ def go_status_fields(layer, base_status, st):
         field = key[0].upper() + key[1:]
         if field in st:
             states[key] = go_container_statuses(layer, base_status, st[field])
-    return {
-        "conditions": conditions,
-        **states,
-        "phase": phase,
-        "podIP": go_string(layer, base_status + st["PodIP"][1], 64),
-    }
+    from volatility3.plugins.linux.volatility_k8s.records.pod_go import valid_pod_ip
+
+    status = {"conditions": conditions, **states, "phase": phase}
+    for field, key in (("PodIP", "podIP"), ("HostIP", "hostIP")):
+        if field in st:
+            try:
+                value = go_string(layer, base_status + st[field][1], 64)
+            except ERRORS:
+                continue
+            if valid_pod_ip(value):
+                status[key] = value
+    return status
 
 
 def go_status(layer, address, layout, uid, known, pod_list=False, inspect_reader=None):
@@ -475,6 +474,7 @@ def go_status(layer, address, layout, uid, known, pod_list=False, inspect_reader
             ("ResourceVersion", "resourceVersion"),
         )
     }
+    identity["uid"] = containerd.normalized_uid(identity["uid"])
     if (
         identity["uid"] != uid
         or (identity["namespace"], identity["name"]) != known
@@ -513,19 +513,34 @@ def go_status(layer, address, layout, uid, known, pod_list=False, inspect_reader
                 obj["_declared_containers"] = names
         except ERRORS:
             pass
+    from volatility3.plugins.linux.volatility_k8s.records.pod_go import Reader
+
     try:
-        flag_type, flag_offset = spec_fields["HostNetwork"]
-        # internal/abi.Type has Kind at byte 23 on the 64-bit Go layout read
-        # above. A reflected one-byte Bool field may hold only 0 or 1.
-        if flag_offset < qword(layer, spec_type) and (
-            qword(layer, flag_type) == 1 and layer.read(flag_type + 23, 1)[0] & 31 == 1
-        ):
-            flag = layer.read(base + spec_offset + flag_offset, 1)[0]
-            if flag in (0, 1):
-                obj["_host_network"] = bool(flag)
+        flags = Reader(layer).record(spec_type, base + spec_offset, ISOLATION_SPEC)
+        if flags:
+            obj["_inspection_spec"] = flags
     except ERRORS:
         pass
     return obj if status is not None or "_declared_containers" in obj else None
+
+
+ISOLATION_SPEC = {n: pod_proto.SPEC[n] for n in (11, 12, 13, 27)}
+
+
+def consensus(candidates):
+    observed = defaultdict(list)
+    for candidate in candidates:
+        for key, value in candidate.items():
+            observed[key].append(value)
+    agreed = {}
+    for key, values in observed.items():
+        if all(value == values[0] for value in values):
+            agreed[key] = values[0]
+        elif all(isinstance(value, dict) for value in values):
+            partial = consensus(values)
+            if partial:
+                agreed[key] = partial
+    return agreed
 
 
 def go_pods(context, layer, exe, heap, known, pod_list=False, inspect_pod=False):
@@ -536,8 +551,14 @@ def go_pods(context, layer, exe, heap, known, pod_list=False, inspect_pod=False)
     if not layouts or not known:
         return
     pointers = {}
-    for address, raw_uid in scan(context, layer, [u.encode() for u in known], heap):
-        pointers[struct.pack("<QQ", address, len(raw_uid))] = raw_uid.decode()
+    spellings = {
+        raw.encode(): uid
+        for uid in known
+        for spelling in (uid, uid.replace("-", "_"))
+        for raw in (spelling, spelling.upper())
+    }
+    for address, raw_uid in scan(context, layer, spellings, heap):
+        pointers[struct.pack("<QQ", address, len(raw_uid))] = spellings[raw_uid]
         if len(pointers) >= 65536:
             break
     for addr, ref in scan(context, layer, pointers, heap):
@@ -552,16 +573,30 @@ def go_pods(context, layer, exe, heap, known, pod_list=False, inspect_pod=False)
                     found.append(pod)
             except ERRORS:
                 continue
-        if not found or any(p["metadata"] != found[0]["metadata"] for p in found):
+        if not found:
             continue
-        obj = found[0]
-        for key in ("_host_network", "_declared_containers"):
-            if len({p.get(key) for p in found}) != 1:
-                obj.pop(key, None)
-        if any(p.get("_inspection_spec") != obj.get("_inspection_spec") for p in found):
-            obj.pop("_inspection_spec", None)
-        if any(p["status"] != obj["status"] for p in found):
-            obj["status"] = {}
+        meta = consensus(p["metadata"] for p in found)
+        if any(key not in meta for key in ("uid", "name", "namespace")) or (
+            "resourceVersion" in found[0]["metadata"] and "resourceVersion" not in meta
+        ):
+            continue
+        obj = {
+            "kind": "Pod",
+            "metadata": meta,
+            "_source": found[0]["_source"],
+            "_location": "; ".join(dict.fromkeys(p["_location"] for p in found)),
+        }
+        names = {
+            p["_declared_containers"] for p in found if "_declared_containers" in p
+        }
+        if len(names) == 1:
+            obj["_declared_containers"] = names.pop()
+        obj["status"] = consensus(p["status"] for p in found)
+        spec = consensus(p.get("_inspection_spec", {}) for p in found)
+        if spec:
+            obj["_inspection_spec"] = spec
+        if "hostNetwork" in spec:
+            obj["_host_network"] = spec["hostNetwork"]
         if obj["status"] or "_declared_containers" in obj or "_inspection_spec" in obj:
             yield obj
 
@@ -627,7 +662,8 @@ def status_patch(obj, uids):
     meta, status = obj["metadata"], obj["status"]
     if not isinstance(meta, dict) or not isinstance(status, dict):
         return
-    if not isinstance(meta.get("uid"), str) or meta["uid"] not in uids:
+    meta = {**meta, "uid": containerd.normalized_uid(meta.get("uid"))}
+    if meta["uid"] not in uids:
         return
     result = patch_fields(
         status,
@@ -730,11 +766,89 @@ STORAGE_SCHEMAS = {
 }
 
 
+SERVICE_PORT = {
+    "name": str,
+    "protocol": str,
+    "port": int,
+    "nodePort": int,
+    "targetPort": (int, str),
+}
+SERVICE_SPEC = {
+    **dict.fromkeys(
+        (
+            "clusterIP",
+            "type",
+            "sessionAffinity",
+            "loadBalancerIP",
+            "externalName",
+            "externalTrafficPolicy",
+        ),
+        str,
+    ),
+    "ports": [SERVICE_PORT],
+    "selector": "stringMap",
+    "clusterIPs": [str],
+    "externalIPs": [str],
+}
+NETWORK_META = {
+    **dict.fromkeys(("uid", "name", "namespace", "resourceVersion"), str),
+    "labels": "stringMap",
+    "ownerReferences": [dict.fromkeys(("kind", "uid", "name"), str)],
+}
+NETWORK_FIELDS = {
+    "Service": {
+        "spec": SERVICE_SPEC,
+        "status": {
+            "loadBalancer": {
+                "ingress": [dict.fromkeys(("ip", "hostname", "ipMode"), str)]
+            }
+        },
+    },
+    "EndpointSlice": {
+        "addressType": str,
+        "ports": [{"name": str, "protocol": str, "port": int}],
+        "endpoints": [
+            {
+                "addresses": [str],
+                "conditions": {"ready": bool},
+                "targetRef": dict.fromkeys(REF, str),
+            }
+        ],
+    },
+}
+
+
+def network_projection(value, shape):
+    if isinstance(shape, dict) and isinstance(value, dict):
+        return {
+            key: network_projection(value[key], field)
+            for key, field in shape.items()
+            if key in value and value[key] is not None
+        }
+    if isinstance(shape, list) and isinstance(value, list):
+        return [network_projection(item, shape[0]) for item in value]
+    if (
+        shape == "stringMap"
+        and isinstance(value, dict)
+        and all(isinstance(v, str) for v in value.values())
+    ):
+        return value
+    if type(value) in (shape if isinstance(shape, tuple) else (shape,)):
+        return value
+    raise ValueError("invalid network resource field")
+
+
 def json_resource(obj, comm=None, uids=()):
     """Accept typed resources or a cgroup-anchored untyped kubelet Pod."""
     if not isinstance(obj, dict):
         return
     kind = obj.get("kind")
+    if isinstance(obj.get("metadata"), dict):
+        meta = obj["metadata"]
+        obj = {
+            **obj,
+            "metadata": {**meta, "uid": containerd.normalized_uid(meta.get("uid"))},
+        }
     if isinstance(kind, str) and kind in STORAGE_SCHEMAS:
         meta = obj.get("metadata")
         if (
@@ -762,6 +876,23 @@ def json_resource(obj, comm=None, uids=()):
     kind, version = obj.get("kind"), obj.get("apiVersion")
     if kind == "Event" and version in ("v1", events.GROUP):
         return events.pod_event(obj)
+    if isinstance(kind, str) and kind in NETWORK_FIELDS:
+        expected = "v1" if kind == "Service" else "discovery.k8s.io/v1"
+        required = ("spec",) if kind == "Service" else ("addressType", "endpoints")
+        if version != expected or any(obj.get(key) is None for key in required):
+            return
+        try:
+            return network_projection(
+                obj,
+                {
+                    "kind": str,
+                    "apiVersion": str,
+                    "metadata": NETWORK_META,
+                    **NETWORK_FIELDS[kind],
+                },
+            )
+        except ValueError:
+            return
     typed = kind == "Pod" and version == "v1"
     kubelet_pod = (
         comm == "kubelet"
@@ -787,7 +918,7 @@ def json_resource(obj, comm=None, uids=()):
 # order and whitespace differ between Go serializers and human-readable buffers.
 JSON_START = (
     rb'\{[ \t\r\n]*"(?:apiVersion|kind|metadata|spec|status|involvedObject|regarding|'
-    rb"reason|message|note|type|eventTime|series|action|count|related|source|"
+    rb"addressType|endpoints|ports|reason|message|note|type|eventTime|series|action|count|related|source|"
     rb"firstTimestamp|lastTimestamp|reportingComponent|reportingController|"
     rb'reportingInstance|deprecated(?:Count|Source|FirstTimestamp|LastTimestamp))"[ \t\r\n]*:'
 )
@@ -798,14 +929,15 @@ class DescribeScanner(scanners.RegExScanner):
 
     def __init__(self, marks):
         pattern = b"|".join(re.escape(mark) for mark in marks)
-        super().__init__(JSON_START + b"|" + pattern)
+        self.marks = marks
+        super().__init__(pattern + b"|" + JSON_START)
 
     def __call__(self, data, data_offset):
         for match in self.regex.finditer(data):
             pos = match.start()
             if pos < self.chunk_size:
                 mark = match.group()
-                yield pos + data_offset, None if mark.startswith(b"{") else mark
+                yield pos + data_offset, mark if mark in self.marks else None
 
 
 def resident_document(layer, pos, lo, end):
@@ -843,15 +975,9 @@ def memory_records(
         marks = {containerd.CRI_MARK: "cri"}
     else:
         marks = {mark: kind for mark, kind in MARKERS.items() if kind in kinds}
-    if comm == "kubelet" and "Pod" in kinds:
-        marks[PATCH_MARK] = "patch"
     if sandbox_network and comm in ("containerd", "crio"):
         marks.update(dict.fromkeys(sandbox.STATUS_MARKERS, "sandbox_status"))
-    describe = comm != "containerd" and (
-        "Event" in kinds
-        or bool(STORAGE_SCHEMAS.keys() & kinds)
-        or ((pod_dns or pod_security) and "Pod" in kinds)
-    )
+    describe = comm != "containerd" and bool(set(kinds).intersection(MARKERS.values()))
     if not marks:
         return
     scanner = (
@@ -867,21 +993,20 @@ def memory_records(
                     if obj and obj["kind"] in kinds:
                         yield "json", obj, pos
                     elif raw and comm == "kubelet" and "Pod" in kinds:
-                        if (
-                            layer.read(pos, min(len(PATCH_MARK), end - pos))
-                            != PATCH_MARK
-                        ):
-                            continue
                         patch = status_patch(raw, uids)
                         if patch:
                             yield "patch", patch, pos
                     continue
                 kind = marks[mark]
                 if kind == "cri":
-                    raw = read_json(layer, pos, end, strict=sandbox_network)
+                    raw = read_json(layer, pos, end, strict=True)
                     ident = containerd.cri(raw)
                     if ident and ident[0] in uids:
                         yield "cri", ident, pos
+                        if ident[1] != ident[2] and (
+                            image := containerd.cri_image(raw)
+                        ):
+                            yield "cri_image", (ident[0], ident[1], *image), pos
                         if sandbox_network and ident[1] == ident[2]:
                             yield (
                                 "sandbox_network",
@@ -895,12 +1020,6 @@ def memory_records(
                     )
                     if fact and fact[0] in uids:
                         yield "sandbox_network", fact, pos
-                elif kind == "patch":
-                    if layer.read(pos + len(mark), 36).decode("ascii") not in uids:
-                        continue
-                    obj = status_patch(read_json(layer, pos, end), uids)
-                    if obj:
-                        yield "patch", obj, pos
                 else:
                     length_at = pos + len(mark)
                     n, start = varint(

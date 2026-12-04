@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from volatility3.plugins.linux.volatility_k8s.records import kubernetes as k
 
 from volatility3.plugins.linux.volatility_k8s.records import pod_proto as proto
+from volatility3.plugins.linux.volatility_k8s.records.containerd import valid_image_ref
 
 # The JSON/protobuf projection also names each reflected field, except embedded
 # structs (flattened by Kubernetes) and fields with a different Go name.
@@ -20,7 +21,13 @@ EMBEDDED = {
 }
 ALIASES = {"lastState": "LastTerminationState", "metadata": "ObjectMeta"}
 PHASES = {"Pending", "Running", "Succeeded", "Failed", "Unknown"}
-INHERITED_SECURITY_FIELDS = ("runAsUser", "runAsGroup", "seccompProfile")
+INHERITED_SECURITY_FIELDS = (
+    "runAsUser",
+    "runAsGroup",
+    "seccompProfile",
+    "seLinuxOptions",
+    "appArmorProfile",
+)
 CONDITION_NAME = re.compile(r"[A-Za-z0-9](?:[-_.A-Za-z0-9]{0,61}[A-Za-z0-9])?")
 DNS_LABEL = re.compile(r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?")
 
@@ -37,6 +44,8 @@ def valid_condition_name(value):
 
 
 def valid_pod_ip(value):
+    if not isinstance(value, str):
+        return False
     try:
         ipaddress.ip_address(value)
     except ValueError:
@@ -47,14 +56,18 @@ def valid_pod_ip(value):
 def validate_status(status):
     # A well-formed Go string may still point to reused heap storage. Keep the
     # valid fields from a partially damaged candidate before merging evidence.
-    if "podIP" in status and not valid_pod_ip(status["podIP"]):
-        del status["podIP"]
-    if status.get("podIPs"):
-        status["podIPs"] = [
-            ip for ip in status["podIPs"] if valid_pod_ip(ip.get("ip", ""))
-        ]
-        if not status["podIPs"]:
-            del status["podIPs"]
+    for key in ("podIP", "hostIP"):
+        if key in status and not valid_pod_ip(status[key]):
+            del status[key]
+        plural = key + "s"
+        if status.get(plural):
+            status[plural] = [
+                ip
+                for ip in status[plural]
+                if isinstance(ip, dict) and valid_pod_ip(ip.get("ip"))
+            ]
+            if not status[plural]:
+                del status[plural]
     if status.get("conditions"):
         status["conditions"] = [
             condition
@@ -66,6 +79,23 @@ def validate_status(status):
             del status["conditions"]
     for key in k.STATUS_LISTS:
         for container in status.get(key, ()):
+            validate_container(container)
+            if "restartCount" in container:
+                count = container["restartCount"]
+                if type(count) is not int or not 0 <= count <= 1_000_000:
+                    del container["restartCount"]
+            for field in ("state", "lastState"):
+                if field in container:
+                    state = container[field]
+                    if (
+                        not isinstance(state, dict)
+                        or len(state) > 1
+                        or not state.keys() <= {"running", "waiting", "terminated"}
+                        or any(
+                            not isinstance(details, dict) for details in state.values()
+                        )
+                    ):
+                        del container[field]
             image_id = container.get("imageID")
             # Image IDs can be runtime-specific, including opaque identifiers.
             if image_id and (
@@ -74,6 +104,11 @@ def validate_status(status):
                 or any(char.isspace() for char in image_id)
             ):
                 del container["imageID"]
+
+
+def validate_container(container):
+    if "image" in container and not valid_image_ref(container["image"]):
+        del container["image"]
 
 
 class Reader:
@@ -175,7 +210,12 @@ class Reader:
             ptr, length, cap = struct.unpack("<QQQ", self.layer.read(at, 24))
             # A nil capability list does not record an explicit empty list.
             if not 0 <= length <= cap <= 256 or (
-                not ptr and (cap or form is proto.CAPABILITY_NAMES)
+                not ptr
+                and (
+                    cap
+                    or form is proto.CAPABILITY_NAMES
+                    or form is proto.SUPPLEMENTAL_GROUPS
+                )
             ):
                 return
             elem = k.qword(self.layer, typ + 48)
@@ -184,6 +224,8 @@ class Reader:
                 self.value(elem, ptr + n * stride, form[0]) for n in range(length)
             ]
             if all(v is not None and v != {} for v in values):
+                if form is proto.CAPABILITY_NAMES or form is proto.SUPPLEMENTAL_GROUPS:
+                    return sorted(set(values))
                 return values
         elif form in ("stringMap", "quantityMap") and kind == 21 and size == 8:
             return self.string_keyed_map(
@@ -366,6 +408,9 @@ class Reader:
             except k.ERRORS:
                 parts[field] = {}
         spec, status = parts["Spec"], parts["Status"]
+        for group in ("containers", "initContainers", "ephemeralContainers"):
+            for container in spec.get(group, ()):
+                validate_container(container)
         validate_status(status)
         # A UID can also occur in a detached ObjectMeta. Require additional
         # evidence from an adjacent PodSpec or PodStatus at the reflected offsets.
@@ -376,7 +421,7 @@ class Reader:
                 return
         obj = {
             "kind": "Pod",
-            "metadata": {**identity, **parts["ObjectMeta"]},
+            "metadata": {**parts["ObjectMeta"], **identity},
             "status": status,
         }
         if spec:
@@ -480,6 +525,7 @@ def storage_objects(context, layer, exe, heap, resources):
                         or not re.fullmatch(r"[0-9]{1,20}", identity["resourceVersion"])
                     ):
                         continue
+                    identity["uid"] = k.containerd.normalized_uid(identity["uid"])
                     base = at - top["ObjectMeta"][1]
                     reader.remaining = 10000
                     obj = {"kind": kind, "metadata": identity}

@@ -176,7 +176,22 @@ def container_state(report, label, observations, live=()):
             report.show(title, values, indent)
 
 
-def containers(report, specs, statuses, runtime, images):
+def container_attempts(names, states, runtime, ended):
+    """Keep distinct executions of one named container in separate report entries."""
+    for name in names:
+        states_by_id = defaultdict(list)
+        for state, ref in states[name]:
+            states_by_id[workloads.full_cid(state.get("containerID"))].append(
+                (state, ref)
+            )
+        live = dict(runtime.get(name, ()))
+        retired = dict(ended.get(name, ()))
+        ids = dict.fromkeys([*states_by_id, *live, *retired]) or {None: None}
+        for cid in ids:
+            yield name, cid, states_by_id[cid], live.get(cid), retired.get(cid)
+
+
+def containers(report, specs, statuses, runtime, images, ready, ended):
     groups = [
         (heading, named(specs, spec_key), named(statuses, status_key))
         for heading, spec_key, status_key in GROUPS
@@ -186,36 +201,53 @@ def containers(report, specs, statuses, runtime, images):
         for _, specs_by_name, states in groups
         for name in (*specs_by_name, *states)
     }
-    for heading, declared, states in groups:
+    for (heading, declared, states), (_, _, status_key) in zip(groups, GROUPS):
         names = dict.fromkeys([*declared, *states])
         if heading == "Containers":
-            names.update((name, None) for name in runtime if name not in declared_names)
+            names.update(
+                (name, None)
+                for name in sorted(runtime.keys() | ended.keys())
+                if name not in declared_names
+            )
         elif not names:
             continue
         report.heading(heading)
         if not names:
             report.show("", indent=2)
-        for name in names:
+        for name, cid, st, live_ref, retired in container_attempts(
+            names, states, runtime, ended
+        ):
             report.heading(name, 2)
-            decl, st = declared[name], states[name]
-            live = runtime.get(name, ())
+            decl = declared[name]
+            live = [(cid, live_ref)] if live_ref else []
             ids = [
-                (v, ref)
-                for v, ref in fields(st, "containerID")
-                if workloads.full_cid(v)
+                (value, ref)
+                for value, ref in fields(st, "containerID")
+                if workloads.full_cid(value)
             ]
-            # Retain the observed scheme only for the corresponding complete ID.
-            prefixed = {workloads.full_cid(v) for v, _ in ids}
-            ids.extend((cid, ref) for cid, ref in live if cid not in prefixed)
+            if cid and (not ids or len({value for value, _ in ids}) > 1):
+                ids = [(cid, live_ref or (retired[1] if retired else st[0][1]))]
+            terminated = []
+            if retired and not live:
+                (_, _, code), ref = retired
+                terminated = [({"terminated": {"exitCode": code}}, ref)]
             report.show("Container ID", ids, 4)
-            image = fields(decl, "image") or fields(st, "image")
-            observed = [entry for cid, _ in live for entry in images.get(cid, ())]
-            report.show("Image", image or observed, 4)
+            image = images.get(cid, ())
+            if not cid:
+                image = [
+                    (v, ref)
+                    for v, ref in fields(decl, "image") or fields(st, "image")
+                    if containerd.valid_image_ref(v)
+                ]
+            report.show("Image", image, 4)
             report.show("Image ID", fields(st, "imageID"), 4)
             for label, key in (("Port", "containerPort"), ("Host Port", "hostPort")):
                 report.show(label, fields(decl, "ports"), 4, lambda v: ports(v, key))
-            container_state(report, "State", fields(st, "state"), live)
-            report.show("Ready", fields(st, "ready"), 4)
+            container_state(report, "State", fields(st, "state") or terminated, live)
+            ready_values = (
+                ready.get((status_key, name, cid), ()) if cid else fields(st, "ready")
+            )
+            report.show("Ready", ready_values, 4)
             report.show("Restart Count", fields(st, "restartCount"), 4)
             resources = [
                 (r, ref) for r, ref in fields(decl, "resources") if isinstance(r, dict)
@@ -373,51 +405,29 @@ def describe(metadata, records, inventory, identity, objects):
             [o for o in current if "spec" in o or "_inspection_spec" in o]
         )
     ]
-    live_ids, _ = workloads.live_container_ids(records, require_attribution=True)
+    live_ids, uncertain_ids = workloads.live_container_ids(
+        records, require_attribution=True
+    )
     sandbox = {
         identity[2]
         for (u, _), (identity, _, _) in metadata.attempts.items()
         if u == uid
     }
     live_ids -= sandbox
-    candidates = [obj for obj in current if obj.get("status")]
-    matched = (
-        [
-            o
-            for o in candidates
-            if workloads.matches_active_attempts(o["status"], live_ids)
-        ]
-        if live_ids
-        else candidates
-    )
-    statuses = [(obj["status"], source(obj)) for obj in latest(matched)]
-    container_observations = list(statuses)
-    # A partial Pod status may still identify one current attempt by its full ID.
-    # Keep that container's fields without promoting its parent Pod's status.
-    matched_ids = {
-        workloads.full_cid(c.get("containerID"))
-        for status, _ in statuses
-        for c in workloads.container_statuses(status)
+    selected, selected_containers = workloads.report_statuses(current, live_ids)
+    statuses = [(st, source(obj)) for obj, st in selected]
+    container_observations = [(st, source(obj)) for obj, st in selected_containers]
+    ready = defaultdict(list)
+    for obj in current:
+        for key in kubernetes.STATUS_LISTS:
+            for c in obj.get("status", {}).get(key, ()):
+                cid = workloads.full_cid(c.get("containerID"))
+                if cid and type(c.get("ready")) is bool:
+                    ready[key, c.get("name"), cid].append((obj, c["ready"]))
+    ready = {
+        slot: [(v, source(o)) for o, v in workloads.latest_matches(entries, ready=True)]
+        for slot, entries in ready.items()
     }
-    for cid in sorted(live_ids - matched_ids):
-        relevant = [
-            o
-            for o in candidates
-            if any(
-                workloads.full_cid(c.get("containerID")) == cid
-                for c in workloads.container_statuses(o["status"])
-            )
-        ]
-        for obj in latest(relevant):
-            part = {
-                key: [
-                    c
-                    for c in obj["status"].get(key, ())
-                    if workloads.full_cid(c.get("containerID")) == cid
-                ]
-                for key in kubernetes.STATUS_LISTS
-            }
-            container_observations.append((part, source(obj)))
     names_by_id = defaultdict(set)
     for st, _ in container_observations:
         for c in workloads.container_statuses(st):
@@ -469,13 +479,48 @@ def describe(metadata, records, inventory, identity, objects):
             or None
         ),
     )
-    images = {cid: metadata.images.get((uid, cid), ()) for cid in live_ids}
-    containers(report, specs, container_observations, runtime, images)
+    report_ids = live_ids | {
+        workloads.full_cid(c.get("containerID"))
+        for st, _ in container_observations
+        for c in workloads.container_statuses(st)
+    }
+    ended = defaultdict(list)
+    for (pod_uid, cid), (ident, _, _) in metadata.attempts.items():
+        if (
+            pod_uid != uid
+            or cid in sandbox
+            or cid in live_ids
+            or cid in uncertain_ids
+            or not ident[5]
+        ):
+            continue
+        status = metadata.statuses.get(cid)
+        if status and status[0][0] == "terminated" and not runtime.get(ident[5]):
+            ended[ident[5]].append((cid, status))
+    images = {
+        cid: metadata.image_observations(uid, cid, historical=cid not in live_ids)
+        for cid in report_ids
+        if cid
+    }
+    containers(report, specs, container_observations, runtime, images, ready, ended)
     report.heading("Conditions")
     conditions = named(statuses, "conditions", "type")
     if not conditions:
         report.show("", indent=2)
     for typ, values in conditions.items():
+        if typ == "Ready":
+            values = [
+                (c, source(obj))
+                for obj, c in workloads.latest_matches(
+                    [
+                        (obj, c)
+                        for obj, st in selected
+                        for c in st.get("conditions", ())
+                        if c.get("type") == "Ready"
+                    ],
+                    ready=True,
+                )
+            ]
         report.show(typ, fields(values, "status"), 2)
         for key in ("reason", "message", "lastTransitionTime", "lastProbeTime"):
             details = fields(values, key)
@@ -515,16 +560,7 @@ def describe(metadata, records, inventory, identity, objects):
 
 
 def reports(metadata, index, selector):
-    references = defaultdict(list)
-    for obj in metadata.events:
-        target = obj["involvedObject"]
-        references[target["uid"]].append(
-            {
-                "metadata": target,
-                "_source": obj["_source"] + " Pod reference",
-                "_location": obj["_location"],
-            }
-        )
+    references = metadata.event_references()
     for records, inventory, identity in metadata.pod_identities(
         index, references=references
     ):
@@ -538,7 +574,7 @@ def reports(metadata, index, selector):
             )
         ):
             continue
-        objects = metadata.observations.get(uid) or (
-            [metadata.pods[uid]] if uid in metadata.pods else []
-        )
+        objects = list(metadata.observations.get(uid, ()))
+        if uid in metadata.pods and metadata.pods[uid] not in objects:
+            objects.append(metadata.pods[uid])
         yield describe(metadata, records, inventory, identity, objects)
