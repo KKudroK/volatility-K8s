@@ -476,6 +476,16 @@ def projection(monkeypatch):
     root.children.extend([generation, link, public])
     generation.children.append(regular)
     monkeypatch.setattr(recovery.mounts, "symlink_target", lambda inode: inode.target)
+    monkeypatch.setattr(
+        recovery.mounts,
+        "iter_subdirs",
+        lambda entry, mask, limit=65536: iter(entry.children),
+    )
+    monkeypatch.setattr(
+        recovery.mounts,
+        "dentry_name",
+        lambda entry: entry.d_name.name_as_str(),
+    )
     return NS(
         mount=mount,
         data=data,

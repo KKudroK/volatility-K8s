@@ -208,7 +208,7 @@ def projection_links(tree, mount, mask):
     """Only accept kubelet's two relative, single-directory link steps."""
     links = {}
     try:
-        for child in mount.root.get_subdirs():
+        for child in mounts.iter_subdirs(mount.root, mask):
             try:
                 if (
                     int(child.d_parent) & mask != mount.root_dentry
@@ -216,7 +216,7 @@ def projection_links(tree, mount, mask):
                     or (mount.vfs, child.vol.offset & mask) in tree.children
                 ):
                     continue
-                name = child.d_name.name_as_str()
+                name = mounts.dentry_name(child)
                 if not mounts.component(name):
                     continue
                 inode = child.d_inode
@@ -230,9 +230,9 @@ def projection_links(tree, mount, mask):
                 ):
                     target = mounts.symlink_target(inode.dereference())
                 links[name] = target if name not in links else None
-            except kernel.READ_ERRORS:
+            except (*kernel.READ_ERRORS, KeyError, RecursionError):
                 continue
-    except kernel.READ_ERRORS:
+    except (*kernel.READ_ERRORS, KeyError, RecursionError):
         return None, set()
     generation = links.get("..data")
     if not generation or not re.fullmatch(r"\.\.\d{4}_\d{2}_\d{2}_[\w.-]+", generation):
