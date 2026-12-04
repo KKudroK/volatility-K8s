@@ -1,5 +1,6 @@
 """Read selected core/v1 fields using the kubelet executable's reflected types."""
 
+import ipaddress
 import re
 import struct
 from datetime import datetime, timedelta
@@ -20,6 +21,59 @@ EMBEDDED = {
 ALIASES = {"lastState": "LastTerminationState", "metadata": "ObjectMeta"}
 PHASES = {"Pending", "Running", "Succeeded", "Failed", "Unknown"}
 INHERITED_SECURITY_FIELDS = ("runAsUser", "runAsGroup", "seccompProfile")
+CONDITION_NAME = re.compile(r"[A-Za-z0-9](?:[-_.A-Za-z0-9]{0,61}[A-Za-z0-9])?")
+DNS_LABEL = re.compile(r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?")
+
+
+def valid_condition_name(value):
+    prefix, slash, name = value.rpartition("/")
+    return bool(CONDITION_NAME.fullmatch(name)) and (
+        not slash
+        or (
+            len(prefix) <= 253
+            and all(DNS_LABEL.fullmatch(p) for p in prefix.split("."))
+        )
+    )
+
+
+def valid_pod_ip(value):
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return "%" not in value
+
+
+def validate_status(status):
+    # A well-formed Go string may still point to reused heap storage. Keep the
+    # valid fields from a partially damaged candidate before merging evidence.
+    if "podIP" in status and not valid_pod_ip(status["podIP"]):
+        del status["podIP"]
+    if status.get("podIPs"):
+        status["podIPs"] = [
+            ip for ip in status["podIPs"] if valid_pod_ip(ip.get("ip", ""))
+        ]
+        if not status["podIPs"]:
+            del status["podIPs"]
+    if status.get("conditions"):
+        status["conditions"] = [
+            condition
+            for condition in status["conditions"]
+            if valid_condition_name(condition.get("type", ""))
+            and condition.get("status") in ("True", "False", "Unknown")
+        ]
+        if not status["conditions"]:
+            del status["conditions"]
+    for key in k.STATUS_LISTS:
+        for container in status.get(key, ()):
+            image_id = container.get("imageID")
+            # Image IDs can be runtime-specific, including opaque identifiers.
+            if image_id and (
+                image_id.startswith(("/", "\\"))
+                or not image_id.isprintable()
+                or any(char.isspace() for char in image_id)
+            ):
+                del container["imageID"]
 
 
 class Reader:
@@ -312,6 +366,7 @@ class Reader:
             except k.ERRORS:
                 parts[field] = {}
         spec, status = parts["Spec"], parts["Status"]
+        validate_status(status)
         # A UID can also occur in a detached ObjectMeta. Require additional
         # evidence from an adjacent PodSpec or PodStatus at the reflected offsets.
         names = k.declared_container_names(spec) if spec.get("containers") else None
