@@ -3,8 +3,6 @@
 import json
 import re
 from collections import defaultdict
-from base64 import b32encode
-from hashlib import sha256
 
 from volatility3.plugins.linux.volatility_k8s import kernel, output
 from volatility3.plugins.linux.volatility_k8s.analysis import (
@@ -24,6 +22,8 @@ MISSING = "NOT RECOVERED"
 MODES = {"iptables", "nftables", "ipvs"}
 frontends = network.frontends
 valid_ip = network.valid_ip
+verified_ref = services.verified_ref
+service_rules = services.service_rules
 
 
 def proxy_config(raw):
@@ -39,14 +39,20 @@ def proxy_config(raw):
             return None
     else:
         data = {}
-        read_document = False
+        read_document = ended = False
         for line in text.splitlines():
             if not line or line.startswith(("#", " ", "\t")):
                 continue
+            line = line.partition("#")[0].rstrip()
+            if ended:
+                return None
             if line == "---" and not read_document:
                 read_document = True
                 continue
-            if line in ("---", "..."):
+            if line == "...":
+                ended = True
+                continue
+            if line == "---":
                 return None
             read_document = True
             name, sep, value = line.partition(":")
@@ -56,8 +62,11 @@ def proxy_config(raw):
             if name in data:
                 return None
             # A kube-proxy mode is a single word; YAML anchors and tags cannot attest it.
-            value = value.partition("#")[0].strip()
-            data[name] = value.strip("\"'")
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                data[name] = value[1:-1]
+            else:
+                data[name] = value or None
     if (
         data.get("kind") == "KubeProxyConfiguration"
         and isinstance(data.get("apiVersion"), str)
@@ -65,9 +74,11 @@ def proxy_config(raw):
             r"kubeproxy\.config\.k8s\.io/v\d+(?:(?:alpha|beta)\d+)?", data["apiVersion"]
         )
         and isinstance(data.get("mode"), str)
-        and data["mode"] in MODES
     ):
-        return data["mode"]
+        if data["mode"] == "":
+            return "iptables (configured default)"
+        if data["mode"] in MODES:
+            return data["mode"]
 
 
 def proxy_arguments(args):
@@ -167,11 +178,6 @@ def nat_changes(value):
     return changes
 
 
-def verified_ref(candidate):
-    ref = candidate.get("target_ref") or {}
-    return ref if ref.get("kind") == "Pod" and ref.get("uid") else {}
-
-
 def candidate_target(candidate, pods):
     ref = verified_ref(candidate)
     if ref:
@@ -211,8 +217,9 @@ def flow_values(
         limitation,
         assigned=assigned,
         exposure_index=ports,
+        exposure=exposure,
+        candidates=[c for group in candidates.values() for c in group],
     )
-    specs = {r["metadata"]["uid"]: r.get("spec", {}) for r in metadata.services}
     for row in rows:
         if row.field not in ("backend", "conntrack_translation") or not isinstance(
             row.text_value, str
@@ -222,7 +229,9 @@ def flow_values(
         if row.field == "backend" and "fd" not in value:
             continue
         socket = inventory.sockets_by_address.get(value.get("socket_address"), {})
-        uid = row.pod_uid if isinstance(row.pod_uid, str) else None
+        uid = value.get(
+            "source_pod_uid", row.pod_uid if isinstance(row.pod_uid, str) else None
+        )
         protocol = value.get("protocol") or socket.get("protocol")
         sid = value["service"]["uid"] if value.get("service") else None
         target = network.remote_endpoint(socket)
@@ -233,31 +242,7 @@ def flow_values(
             exposure.get((target[1], target[2], protocol, sid)) if target else None
         )
         changes = nat_changes(value)
-        corroborated = None
-        if "DNAT" in changes and sid:
-            original_port = target[2] if target else None
-            service_ports = {
-                p["port"]
-                for p in specs[sid].get("ports", ())
-                if services.valid_port(p.get("port"))
-                and (p.get("protocol") or "TCP") == protocol
-                and p.get("nodePort" if frontend == "NodePort" else "port")
-                == original_port
-            }
-            matched = [
-                item
-                for item in candidates.get(sid, ())
-                if len(service_ports) == 1
-                and item["backend_address"] == value.get("backend_address")
-                and item["backend_port"] == value.get("backend_port")
-                and item["protocol"] == protocol
-                and item["service_port"] in service_ports
-            ]
-            corroborated = bool(matched)
-            if value.get("conntrack_only") and matched:
-                uids = {verified_ref(item).get("uid") for item in matched}
-                if len(uids) == 1:
-                    value["backend_pod_uid"] = uids.pop()
+        corroborated = value.get("candidate_match")
         if "DNAT" in changes and sid and (frontend == "ClusterIP" or corroborated):
             kind = "SERVICE DNAT"
         elif "DNAT" in changes:
@@ -358,54 +343,21 @@ def table(header, rows):
     return list(output.text_table(header, rows)) if rows else []
 
 
-def chain_keys(resource):
-    # Kubernetes v1.35 pkg/proxy/{iptables,nftables}/proxier.go and
-    # pkg/proxy/types.go. Only recovered chain names are used as evidence.
-    meta = resource["metadata"]
-    service_name = f"{meta['namespace']}/{meta['name']}"
-    for port in resource.get("spec", {}).get("ports", ()):
-        if not services.valid_port(port.get("port")):
-            continue
-        protocol = (port.get("protocol") or "TCP").lower()
-        name = port.get("name", "")
-        ipt = service_name + (f":{name}" if name else "") + protocol
-        digest = b32encode(sha256(ipt.encode()).digest()).decode()[:16]
-        for prefix in ("KUBE-SVC-", "KUBE-SVL-", "KUBE-EXT-", "KUBE-FW-"):
-            yield "iptables", prefix + digest
-        nft = f"{service_name}/{protocol}/{name}"
-        digest = b32encode(sha256(nft.encode()).digest()).decode()[:8]
-        for prefix in ("service-", "local-", "external-", "firewall-"):
-            yield "nftables", f"{prefix}{digest}-{nft}"
-
-
-def service_rules(resources, ports, rules):
-    chains = defaultdict(set)
-    names = defaultdict(set)
-    for resource in resources:
-        meta = resource["metadata"]
-        for port in resource.get("spec", {}).get("ports", ()):
-            suffix = ":" + port["name"] if port.get("name") else ""
-            names[f"{meta['namespace']}/{meta['name']}{suffix}"].add(meta["uid"])
-        for chain in chain_keys(resource):
-            chains[chain].add(resource["metadata"]["uid"])
-    matched = defaultdict(list)
-    for rule in rules:
-        if rule.service_port_name:
-            uids = names[rule.service_port_name]
-        elif rule.mode and rule.chain:
-            uids = chains[rule.mode, rule.chain]
-        elif rule.mode and rule.frontend:
-            uids = {item["uid"] for item in ports.get(rule.frontend, ())}
-        else:
-            continue
-        if len(uids) == 1:
-            matched[next(iter(uids))].append(rule)
-    return matched
+def ipvs_line(rule):
+    detail = rule.detail
+    if rule.label == "IPVS Destination" and rule.frontend:
+        ip, port, protocol = rule.frontend
+        frontend = f"{dns_report.format_endpoint(str(ip), port)}/{protocol}"
+        if frontend not in detail:
+            detail += f" (for {frontend})"
+    return field(rule.label, detail)
 
 
 def service_details(resources, modes, rules):
     lines = []
-    configured = f"{next(iter(modes))} (configured)" if len(modes) == 1 else None
+    configured = next(iter(modes)) if len(modes) == 1 else None
+    if configured in MODES:
+        configured += " (configured)"
     for resource in resources:
         meta, spec = resource["metadata"], resource.get("spec", {})
         addresses = list(map(str, services.addresses(resource)))
@@ -436,6 +388,7 @@ def service_details(resources, modes, rules):
             if services.valid_port(port.get("nodePort")):
                 lines.append(field("NodePort", f"{port['nodePort']}/{proto}"))
         for key, label in (
+            ("sessionAffinity", "Session Affinity"),
             ("externalName", "ExternalName"),
             ("externalIPs", "External IPs"),
             ("loadBalancerIP", "Requested LB IP"),
@@ -460,19 +413,18 @@ def service_details(resources, modes, rules):
         matches = [
             rule
             for rule in rules.get(meta["uid"], ())
-            if rule.label in ("Kernel Service Chain", "IPVS Virtual Service")
+            if rule.label
+            in ("Kernel Service Chain", "Kernel Service Rule", "IPVS Virtual Service")
             or rule.service_port_name
         ]
-        observed = sorted({rule.mode for rule in matches})
-        mode = configured or (
-            f"{observed[0]} (observed)" if len(observed) == 1 else None
-        )
+        observed = sorted({rule.mode for rule in matches if rule.mode})
+        mode = configured or (", ".join(observed) + " (observed)" if observed else None)
         lines.append(field("Proxy Mode", mode))
         for rule in dict.fromkeys(rules.get(meta["uid"], ())):
             if rule.label not in ("IPVS Virtual Service", "IPVS Destination"):
                 lines.append(field("Service Rules", rule.detail))
             if rule.label in ("IPVS Virtual Service", "IPVS Destination"):
-                lines.append(field(rule.label, rule.detail))
+                lines.append(ipvs_line(rule))
         lines.append("")
     return lines
 
@@ -486,6 +438,7 @@ def candidate_section(candidates, pods):
         rows.add(
             (
                 name,
+                display(item["service_port"]),
                 item["backend_address"],
                 display(item["backend_port"]),
                 display(candidate_target(item, pods)),
@@ -495,7 +448,16 @@ def candidate_section(candidates, pods):
             )
         )
     return table(
-        ("SERVICE", "BACKEND IP", "BACKEND PORT", "POD", "POD UID", "PROTO", "READY"),
+        (
+            "SERVICE",
+            "SERVICE PORT",
+            "BACKEND IP",
+            "BACKEND PORT",
+            "POD",
+            "POD UID",
+            "PROTO",
+            "READY",
+        ),
         sorted(rows),
     )
 
@@ -544,15 +506,12 @@ def flow_details(flows, pods):
                         "source IP on workload network namespace interface",
                     )
                 )
-            if flow.get("backend_pod_uid"):
-                path.append(
-                    field(
-                        "Destination Pod Evidence",
-                        "translated endpoint matches EndpointSlice Pod targetRef",
-                    )
-                )
             if flow.get("conntrack_state"):
                 path.append(field("Conntrack State", flow["conntrack_state"]))
+        if flow.get("destination_pod_evidence"):
+            path.append(
+                field("Destination Pod Evidence", flow["destination_pod_evidence"])
+            )
         if flow.get("fd") is not None:
             path.append(
                 field(
@@ -585,6 +544,8 @@ def flow_details(flows, pods):
         elif chosen:
             path.append(field("Translated Destination", chosen))
             path.append(field("Destination Pod", backend))
+        elif "SNAT" in flow["nat"]:
+            path.append(field("Translated Source", flow["nat"]["SNAT"][1]))
         else:
             path.append(field("Selected Backend IP", None))
         if backend:
@@ -771,8 +732,26 @@ def reports(context, module, index, files, catalog, metadata, pod):
                 "",
             )
         )
+    info = service_details(resources, modes, matched_rules)
+    if pod is None:
+        associated = {r for matches in matched_rules.values() for r in matches}
+        unmatched = [
+            r
+            for r in dict.fromkeys(rules)
+            if r not in associated
+            and r.label in ("IPVS Virtual Service", "IPVS Destination")
+        ]
+        if unmatched:
+            info.extend(
+                (
+                    "[UNMATCHED KERNEL IPVS SERVICES]",
+                    *(ipvs_line(r) for r in unmatched),
+                )
+            )
+    if limitation:
+        info.append(field("Collection Limitation", limitation))
     for title, block in (
-        ("SERVICE INFORMATION", service_details(resources, modes, matched_rules)),
+        ("SERVICE INFORMATION", info),
         ("SERVICE BACKENDS", candidate_section(candidates, pods)),
         ("TRAFFIC PATH", paths),
         ("NETWORK PATH", graph),

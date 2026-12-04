@@ -103,7 +103,14 @@ def host_links(topology, devices, ns, device):
 
 
 def pod_addresses(
-    uid, metadata, runtime_ips, namespaces, topology, *, active_only=False
+    uid,
+    metadata,
+    runtime_ips,
+    namespaces,
+    topology,
+    *,
+    active_only=False,
+    route_data=None,
 ):
     observed = [
         obj
@@ -130,35 +137,65 @@ def pod_addresses(
                 )
             )
         )
-    if pod_ips:
-        return tuple(dict.fromkeys(pod_ips)), "Pod status"
-    if runtime_ips:
-        return runtime_ips, "Runtime"
-    if (
-        len(namespaces) != 1
-        or topology.host_netns is None
-        or topology.host_netns in namespaces
-    ):
-        return (), None
-    addresses = set()
+    primary = tuple(dict.fromkeys(pod_ips)) or tuple(runtime_ips)
+    source = "Pod status" if pod_ips else "Runtime" if runtime_ips else None
+    if len(namespaces) != 1 or topology.host_netns is None:
+        return primary, source
     ns = next(iter(namespaces))
-    for device in topology.namespaces.get(ns, {}).get("interfaces", ()):
-        for text in device.get("addresses", ()):
-            addr = ipaddress.ip_address(text)
-            if not (
-                addr.is_loopback
-                or addr.is_link_local
-                or addr.is_unspecified
-                or addr.is_multicast
+    host = ns == topology.host_netns
+    info = topology.namespaces.get(ns, {})
+    if info.get("issues"):
+        return primary, source
+    defaults = defaultdict(set)
+    for route in (route_data or {}).get(ns, ((), ()))[0]:
+        if (
+            route.kind == 1
+            and not route.source
+            and route.table == 254
+            and route.destination in ("0.0.0.0/0", "::/0")
+        ):
+            defaults[4 if route.destination == "0.0.0.0/0" else 6].add(
+                (route.device, route.ifindex)
+            )
+    candidates = defaultdict(set)
+    errors = set()
+    for dev in info.get("interfaces", ()):
+        if host and not network.host_interface(dev):
+            continue
+        errors.update(dev.get("issues", {}))
+        for raw in dev.get("addresses", ()):
+            ip = network.valid_ip(raw)
+            if not ip or ip.is_loopback:
+                continue
+            # QEMU also assigns a deprecated site-local IPv6 address on the
+            # M0002 host NIC. It does not establish a primary node address.
+            if host and ip.version == 6 and ip.is_site_local:
+                continue
+            if (
+                host
+                and defaults[ip.version]
+                and not any(
+                    (addr is None or addr == dev.get("device_address"))
+                    and (idx is None or idx == dev.get("ifindex"))
+                    and (addr is not None or idx is not None)
+                    for addr, idx in defaults[ip.version]
+                )
             ):
-                addresses.add(addr)
-    # Multiple same-family addresses do not identify the primary Pod address.
-    primary = [
-        str(a)
-        for a in sorted(addresses, key=lambda ip: (ip.version, int(ip)))
-        if sum(other.version == a.version for other in addresses) == 1
-    ]
-    return tuple(primary), "Kernel interface" if primary else None
+                continue
+            candidates[ip.version].add(str(ip))
+    present = {ipaddress.ip_address(ip).version for ip in primary}
+    extra = tuple(
+        next(iter(ips))
+        for family, ips in sorted(candidates.items())
+        if family not in present
+        and len(ips) == 1
+        and "nd_net" not in errors
+        and ("ip_ptr" if family == 4 else "ip6_ptr") not in errors
+    )
+    if not extra:
+        return primary, source
+    basis = "Host network namespace primary interface" if host else "Kernel interface"
+    return primary + extra, f"{source} + {basis}" if source else basis
 
 
 def route_device(devices, ns, entry):
@@ -175,11 +212,15 @@ def sandbox_lines(
 ):
     declaration = network.declared_host_network(uid, metadata)
     if not sandboxes:
-        ips, _ = pod_addresses(uid, metadata, (), task_namespaces, topology)
+        ips, basis = pod_addresses(
+            uid, metadata, (), task_namespaces, topology, route_data=route_data
+        )
         yield field("Runtime", MISSING)
         yield field("Sandbox ID", MISSING)
         yield field("Sandbox State", MISSING)
         yield field("Pod IP", joined(ips))
+        if basis:
+            yield field("Pod IP Source", basis)
         yield field(
             "Network NS (tasks)",
             joined([ns_label(topology, ns) for ns in sorted(task_namespaces)]),
@@ -198,7 +239,9 @@ def sandbox_lines(
         if "CRI-O" in entry[0]:
             runtime.append("CRI-O")
         runtime_ips = tuple(sorted({ip for f in facts for ip in f.get("ips", ())}))
-        ips, _ = pod_addresses(uid, metadata, runtime_ips, namespaces, topology)
+        ips, basis = pod_addresses(
+            uid, metadata, runtime_ips, namespaces, topology, route_data=route_data
+        )
         assigned = {
             ip
             for ns in known
@@ -229,6 +272,8 @@ def sandbox_lines(
         yield field("Sandbox ID", sid)
         yield field("Sandbox State", unanimous([f.get("state") for f in facts]))
         yield field("Pod IP", joined(ips))
+        if basis:
+            yield field("Pod IP Source", basis)
         yield field("Runtime IPs", joined(runtime_ips))
         if runtime_ips:
             yield field(
@@ -537,7 +582,9 @@ def reports(context, module, index, metadata, pod):
                 }
             )
         )
-        ips, _ = pod_addresses(uid, metadata, runtime_ips, namespaces, topology)
+        ips, _ = pod_addresses(
+            uid, metadata, runtime_ips, namespaces, topology, route_data=route_data
+        )
         lines.extend(graph(topology, name, ips, sandboxes, anchors, namespaces, links))
         if topology.issues:
             lines.extend(

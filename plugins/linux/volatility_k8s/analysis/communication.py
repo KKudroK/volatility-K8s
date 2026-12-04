@@ -58,7 +58,7 @@ def addresses_by_pod(pods, metadata, net, namespaces):
             uid, metadata, (), known, net, active_only=True
         )
         display[uid] = ips, basis
-        if basis != "Pod status":
+        if not basis or not basis.startswith("Pod status"):
             continue
         declaration = network.declared_host_network(uid, metadata)
         # Only use PodStatus to identify a remote Pod when it is not known
@@ -402,7 +402,7 @@ def reports(context, module, index, files, metadata, pod):
     net = network.collect_topology(context, module, index)
     assigned = network.namespace_addresses(net)
     inventory = network.collect_sockets(context, module, index, files)
-    ports = services.port_index(metadata)
+    ports, _ = network.frontends(metadata, net, assigned)
     network.enrich_sockets(index, net, metadata, inventory, assigned, ports)
     service_ips = {
         network.canonical_address(str(address))

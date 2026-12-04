@@ -16,6 +16,10 @@ from volatility3.plugins.linux.volatility_k8s.analysis import (
     volumes,
     workloads,
 )
+from volatility3.plugins.linux.volatility_k8s.analysis.dns import (
+    dns_listener,
+    listener_tasks,
+)
 from volatility3.plugins.linux.volatility_k8s.kernel import tasks, vfs
 from volatility3.plugins.linux.volatility_k8s.records import dns_config
 
@@ -227,23 +231,6 @@ def resolver_lines(index, metadata, pods, catalog, selected):
     return lines
 
 
-def dns_listener(sock):
-    protocol, state = sock.get("protocol"), sock.get("state")
-    return (
-        bool(sock.get("sock_address"))
-        and sock.get("local_port") == 53
-        and "sock_backlink" not in sock.get("issues", {})
-        and (
-            (
-                protocol == "UDP"
-                and state == "UNCONNECTED"
-                and not sock.get("remote_port")
-            )
-            or (protocol in ("TCP", "MPTCP") and state == "LISTEN")
-        )
-    )
-
-
 def kube_dns_service_link(context, task):
     # kubelet envvars.FromServices publishes this snapshot in the Pod's environment.
     try:
@@ -314,7 +301,7 @@ def component_values(
             if (
                 target.get("kind") == "Pod"
                 and target.get("uid")
-                and target.get("namespace") == "kube-system"
+                and target.get("namespace", "kube-system") == "kube-system"
             ):
                 linked_pods.add(target.get("uid"))
     declarations = []
@@ -371,8 +358,8 @@ def component_values(
             and uid
             and ns == "kube-system"
             and listeners[addr]
-            and uid in linked_pods
-            and len(service_uids) == 1
+            and (not linked_pods or uid in linked_pods)
+            and len(service_uids) <= 1
             and not any(
                 r["metadata"].get("name") == "kube-dns"
                 and r["metadata"].get("namespace") == ns
@@ -418,7 +405,7 @@ def component_lines(
     return lines
 
 
-def component_rows(context, index, metadata, inventory):
+def component_rows(context, index, metadata, inventory, components=None):
     pods = {
         item.pod_uid: (
             n.text_value if isinstance(n.text_value, str) else None,
@@ -428,7 +415,7 @@ def component_rows(context, index, metadata, inventory):
     }
     for addr, observed in component_values(
         index,
-        recover_components(context, index),
+        recover_components(context, index) if components is None else components,
         pods,
         inventory,
         metadata,
@@ -438,7 +425,15 @@ def component_rows(context, index, metadata, inventory):
         yield index[addr].row(
             dns.ITEM,
             "dns_component",
-            json.dumps(observed, sort_keys=True),
+            json.dumps(
+                {
+                    k: None
+                    if isinstance(v, interfaces.renderers.BaseAbsentValue)
+                    else v
+                    for k, v in observed.items()
+                },
+                sort_keys=True,
+            ),
             "DNS process, socket and Kubernetes records",
             index[addr].location,
         )
@@ -542,7 +537,7 @@ def backend_index(metadata, candidates):
     return indexed
 
 
-def discovery_records(metadata, observations, backends):
+def discovery_records(metadata, observations, backends, zones=()):
     values = defaultdict(set)
     identities = defaultdict(set)
     for svc in metadata.services:
@@ -556,13 +551,18 @@ def discovery_records(metadata, observations, backends):
             if identities[name, ns] == {sid}:
                 for address, *_ in backends[sid]:
                     headless[name, ns, address].add(sid)
-    for _, _, item in dns.response_values(observations, metadata.services):
+    for _, _, item in dns.response_values(observations, metadata.services, zones):
         if item["service"]:
             values[item["service"]["uid"], item["name"]].add(
-                (item["type"], item["address"])
+                (
+                    item["type"],
+                    f"{item['priority']} {item['weight']} {item['port']} {item['target']}"
+                    if item["type"] == "SRV"
+                    else item["address"],
+                )
             )
             continue
-        if item["dns_suffix"]:
+        if item["dns_suffix"] and item["address"]:
             name, ns, *_ = item["name"].split(".")
             candidates = headless[name, ns, item["address"]]
             if len(candidates) == 1:
@@ -656,24 +656,47 @@ def wire_sections(observations):
     recovered, queries = defaultdict(set), defaultdict(set)
     for _, _, _, message in observations:
         for answer in message.answers:
-            result = (
-                f"{answer.priority} {answer.weight} {answer.port} {answer.target}"
-                if answer.type == 33
-                else answer.address
-            )
-            recovered[answer.name, dns.RECORD_TYPES[answer.type], result].add(
-                answer.ttl
-            )
+            if message.rcode or hasattr(answer, "answer"):
+                result = answer.answer
+            else:
+                result = (
+                    f"{answer.priority} {answer.weight} {answer.port} {answer.target}"
+                    if answer.type == 33
+                    else answer.address
+                )
+            kind = message.rcode or dns.RECORD_TYPES[answer.type]
+            ttls = recovered[answer.name, kind, result]
+            if answer.ttl is not None:
+                ttls.add(answer.ttl)
         if not message.answers:
             q = message.questions[0]
             queries[q.name, dns.RECORD_TYPES.get(q.type, "ANY")].add(message.id)
     rows = [
-        (n, t, a, listed(sorted(ttls))) for (n, t, a), ttls in sorted(recovered.items())
+        (n, t, a, listed(sorted(ttls)) or "-")
+        for (n, t, a), ttls in sorted(recovered.items())
     ]
     query_rows = [
         (n, t, listed(sorted(ids))) for (n, t), ids in sorted(queries.items())
     ]
     return rows, query_rows
+
+
+def full_rows(context, index, metadata, inventory, catalog):
+    components = recover_components(context, index)
+    yield from component_rows(context, index, metadata, inventory, components)
+    _, zones = component_config_lines(catalog, index, components)
+    limitations = []
+    observations = list(
+        dns.memory_observations(
+            context,
+            index,
+            listener_tasks(inventory),
+            limitations=limitations,
+            report_servers=components.keys(),
+        )
+    )
+    yield from dns.response_rows(observations, metadata.services, zones)
+    yield from limitations
 
 
 def reports(context, module, index, files, catalog, metadata, pod):
@@ -693,22 +716,24 @@ def reports(context, module, index, files, catalog, metadata, pod):
         else {addr: rec for addr, rec in index.items() if owner_uid(rec) == pod}
     )
     inventory = network.collect_sockets(context, module, index, files)
-    components = recover_components(context, scope)
-    dns_servers = {
-        owner["task_address"]
-        for _, _, owner, sock in inventory.observations
-        if dns_listener(sock)
+    all_components = recover_components(context, index)
+    components = {addr: info for addr, info in all_components.items() if addr in scope}
+    dns_servers = listener_tasks(inventory)
+    scan_index = {
+        addr: rec for addr, rec in index.items() if addr in scope or addr in dns_servers
     }
     limitations = []
     observations = list(
         dns.memory_observations(
             context,
-            scope,
-            dns_servers | components.keys(),
+            scan_index,
+            dns_servers,
             limitations=limitations,
-            report_servers=components.keys(),
+            report_servers=all_components.keys(),
         )
     )
+    if pod is not None:
+        observations = [obs for obs in observations if owner_uid(obs[0]) == pod]
     resolver = resolver_lines(index, metadata, pods, catalog, selected)
     config, zones = component_config_lines(catalog, index, components)
     candidates = list(services.candidate_values(metadata))
@@ -740,7 +765,9 @@ def reports(context, module, index, files, catalog, metadata, pod):
         lines.extend(("", "DNS QUERY ARTIFACTS"))
         lines.extend(output.text_table(("DNS NAME", "TYPE", "MESSAGE ID"), query_rows))
     backends = backend_index(metadata, candidates)
-    matched = discovery_records(metadata, observations, backends)
+    if components != all_components:
+        _, zones = component_config_lines(catalog, index, all_components)
+    matched = discovery_records(metadata, observations, backends, zones)
     links = socket_links(metadata, inventory, pod)
     discovery, relation = service_sections(
         metadata, matched, zones, backends, links, pods, pod is not None

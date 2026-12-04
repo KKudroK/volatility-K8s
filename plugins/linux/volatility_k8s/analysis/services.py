@@ -2,6 +2,8 @@
 
 import ipaddress
 import json
+from base64 import b32encode
+from hashlib import sha256
 from collections import defaultdict
 
 from volatility3.framework import renderers
@@ -122,7 +124,7 @@ def candidate_values(metadata):
             service_port = (
                 matched_port(service, port) if address_port is not None else None
             )
-            for endpoint in obj.get("endpoints", ()):
+            for endpoint in obj.get("endpoints") or ():
                 for value in endpoint.get("addresses", ()):
                     try:
                         address = ipaddress.ip_address(value)
@@ -148,10 +150,96 @@ def candidate_values(metadata):
                     }
 
 
-def candidate_row(value, field="backend_candidate", **kwargs):
+def chain_keys(resource):
+    # Kubernetes v1.35 pkg/proxy/{iptables,nftables}/proxier.go and
+    # pkg/proxy/types.go. Only recovered chain names are used as evidence.
+    meta = resource["metadata"]
+    service_name = f"{meta['namespace']}/{meta['name']}"
+    for port in resource.get("spec", {}).get("ports", ()):
+        if not valid_port(port.get("port")):
+            continue
+        protocol = (port.get("protocol") or "TCP").lower()
+        name = port.get("name", "")
+        ipt = service_name + (f":{name}" if name else "") + protocol
+        digest = b32encode(sha256(ipt.encode()).digest()).decode()[:16]
+        for prefix in ("KUBE-SVC-", "KUBE-SVL-", "KUBE-EXT-", "KUBE-FW-"):
+            yield "iptables", prefix + digest
+        nft = f"{service_name}/{protocol}/{name}"
+        digest = b32encode(sha256(nft.encode()).digest()).decode()[:8]
+        for prefix in ("service-", "local-", "external-", "firewall-"):
+            yield "nftables", f"{prefix}{digest}-{nft}"
+
+
+def service_rules(resources, ports, rules):
+    chains = defaultdict(set)
+    names = defaultdict(set)
+    for resource in resources:
+        meta = resource["metadata"]
+        for port in resource.get("spec", {}).get("ports", ()):
+            suffix = ":" + port["name"] if port.get("name") else ""
+            names[f"{meta['namespace']}/{meta['name']}{suffix}"].add(meta["uid"])
+        for chain in chain_keys(resource):
+            chains[chain].add(resource["metadata"]["uid"])
+    matched = defaultdict(list)
+    for rule in rules:
+        if rule.service_port_name:
+            uids = names[rule.service_port_name]
+        elif rule.frontend:
+            uids = {item["uid"] for item in ports.get(rule.frontend, ())}
+        elif rule.mode and rule.chain:
+            uids = chains[rule.mode, rule.chain]
+        else:
+            continue
+        if len(uids) == 1:
+            matched[next(iter(uids))].append(rule)
+    return matched
+
+
+def rule_rows(resources, ports, rules):
+    owners = {
+        r: uid
+        for uid, matched in service_rules(resources, ports, rules).items()
+        for r in matched
+    }
+    fields = {
+        "IPVS Virtual Service": "ipvs_virtual_service",
+        "IPVS Destination": "ipvs_destination",
+        "Kernel Service Rule": "service_rule",
+    }
+    na = renderers.NotApplicableValue()
+    for rule in dict.fromkeys(rules):
+        if rule.label not in fields:
+            continue
+        value = {"mode": rule.mode, "detail": rule.detail}
+        if rule.label == "Kernel Service Rule":
+            value["chain"] = rule.chain
+        if rule.frontend:
+            ip, port, proto = rule.frontend
+            value.update(frontend_ip=str(ip), frontend_port=port, protocol=proto)
+        if rule.destination:
+            ip, port = rule.destination
+            value.update(destination_ip=str(ip), destination_port=port)
+        if rule in owners:
+            value["service_uid"] = owners[rule]
+        yield workloads.evidence(
+            na,
+            fields[rule.label],
+            json.dumps(value, sort_keys=True),
+            rule.label,
+            na,
+            item=ITEM,
+        )
+
+
+def verified_ref(candidate):
+    ref = candidate.get("target_ref") or {}
+    return ref if ref.get("kind") == "Pod" and ref.get("uid") else {}
+
+
+def candidate_row(value, field="backend_candidate", pod_uid=None, **kwargs):
     endpoint_slice = value["endpoint_slice"]
     return workloads.evidence(
-        renderers.NotApplicableValue(),
+        pod_uid or renderers.NotApplicableValue(),
         field,
         json.dumps(value, sort_keys=True),
         endpoint_slice["source"],
@@ -320,9 +408,9 @@ def translation_value(entry, protocol):
     return value
 
 
-def translation_row(entry, protocol, reason, limitation, **facts):
+def translation_row(entry, protocol, reason, limitation, pod_uid=None, **facts):
     return workloads.evidence(
-        renderers.NotApplicableValue(),
+        pod_uid or renderers.NotApplicableValue(),
         "conntrack_translation",
         json.dumps(translation_value(entry, protocol) | facts, sort_keys=True),
         CONNTRACK_SOURCE,
@@ -342,17 +430,84 @@ def traffic_rows(
     *,
     assigned,
     exposure_index=None,
+    exposure=None,
+    local_pods=(),
+    rules=(),
+    candidates=None,
 ):
-    candidates = list(candidate_values(metadata))
+    if candidates is None:
+        candidates = list(candidate_values(metadata))
+    ports = port_index(metadata) if exposure_index is None else exposure_index
+    if rules:
+        yield from rule_rows(metadata.services, ports, rules)
+    endpoint_uids = defaultdict(set)
     for candidate in candidates:
-        yield candidate_row(candidate)
+        uid = verified_ref(candidate).get("uid")
+        service = candidate["service"]
+        if service:
+            endpoint_uids[
+                service["uid"],
+                candidate["service_port"],
+                candidate["protocol"],
+                candidate["backend_address"],
+                candidate["backend_port"],
+            ].add(uid)
+        yield candidate_row(
+            {**candidate, "target_pod_uid": uid},
+            pod_uid=uid if uid in local_pods else None,
+        )
+
+    node_ports = defaultdict(set)
+    for resource in metadata.services:
+        for declared in resource.get("spec", {}).get("ports", ()):
+            if valid_port(declared.get("nodePort")) and valid_port(
+                declared.get("port")
+            ):
+                node_ports[
+                    resource["metadata"]["uid"],
+                    declared.get("protocol") or "TCP",
+                    declared["nodePort"],
+                ].add(declared["port"])
+
+    def service_port_for(uid, ip, port, proto):
+        if (exposure or {}).get((ip, port, proto, uid)) == "NodePort":
+            numbers = node_ports[uid, proto, port]
+            return next(iter(numbers)) if len(numbers) == 1 else None
+        return port
+
+    host = topology.host_netns
+    links = host_links(topology, assigned)
+
+    def add_endpoint_evidence(value, entry, service_port, protocol):
+        holders = translated_holders(entry, inventory, host, links)
+        holder_uids = {h.get("pod_uid") for h in holders}
+        value["backend_holders"] = holders
+        value["backend_pod_uid"] = (
+            next(iter(holder_uids)) if len(holder_uids) == 1 else None
+        )
+        if value.get("service") and has_destination_translation(entry):
+            uids = endpoint_uids.get(
+                (value["service"]["uid"], service_port, protocol, *entry["reply"][:2]),
+                set(),
+            )
+            value["candidate_match"] = bool(uids)
+            if not value.get("backend_pod_uid") and len(uids) == 1 and None not in uids:
+                value["backend_pod_uid"] = next(iter(uids))
+                value["destination_pod_evidence"] = (
+                    "translated endpoint matches EndpointSlice Pod targetRef"
+                )
+        uid = value.get("backend_pod_uid")
+        if uid:
+            value["backend_pod_local"] = uid in local_pods
+        return uid if uid in local_pods else None
+
     if limitation:
         absent = renderers.NotApplicableValue()
         yield workloads.evidence(
             absent,
             "conntrack_collection",
-            None,
-            CONNTRACK_SOURCE,
+            limitation,
+            "Kernel conntrack and dataplane collection",
             absent,
             item=ITEM,
             status="partial" if records else "unreadable",
@@ -369,9 +524,6 @@ def traffic_rows(
         if key[1] in PROTOCOLS.values()
         for sock, _, _ in refs
     }
-    host = topology.host_netns
-    links = host_links(topology, assigned)
-    ports = port_index(metadata) if exposure_index is None else exposure_index
     assessed_services = set()
     ambiguous_translations = {}
     unresolved_sources = {}
@@ -408,8 +560,12 @@ def traffic_rows(
             "socket_address": address,
         }
         location = f"{record.location}, FD {holder['fd']}, sock VA {address:#x}"
+        service_port = None
         if service:
-            assessed_services.add((service["uid"], remote_port, protocol))
+            service_port = service_port_for(
+                service["uid"], remote, remote_port, protocol
+            )
+            assessed_services.add((service["uid"], service_port, protocol))
         reason = None
         if entry is None:
             reason = limitation or evidence
@@ -444,16 +600,16 @@ def traffic_rows(
                 reason,
             )
             continue
-        holders = translated_holders(entry, inventory, host, links)
-        uids = {holder.get("pod_uid") for holder in holders}
         conntrack_address = entry["address"]
+        value.update(translation_value(entry, protocol), scope_evidence=evidence)
+        source_uid = holder.get("pod_uid")
         value.update(
-            translation_value(entry, protocol),
-            backend_holders=holders,
-            backend_pod_uid=next(iter(uids)) if len(uids) == 1 else None,
-            scope_evidence=evidence,
+            source_pod_uid=source_uid,
+            source_pid=holder.get("pid"),
+            source_container_id=holder.get("container_id"),
         )
-        yield record.row(
+        local_backend = add_endpoint_evidence(value, entry, service_port, protocol)
+        row = record.row(
             ITEM,
             "backend",
             json.dumps(value, sort_keys=True),
@@ -463,6 +619,16 @@ def traffic_rows(
             f"Conntrack match among readable records: {limitation}"
             if limitation
             else None,
+        )
+
+        yield (
+            row
+            if source_uid or not local_backend
+            else row._replace(
+                pod_uid=local_backend,
+                container_id=renderers.NotApplicableValue(),
+                host_pid=renderers.NotApplicableValue(),
+            )
         )
 
     # A socket with an unreadable namespace can identify an original tuple
@@ -500,14 +666,23 @@ def traffic_rows(
                 and not unexplained_reply_destination(entry)
             ):
                 service = matches[0]
-                assessed_services.add((service["uid"], port, protocol))
+                service_port = service_port_for(service["uid"], remote, port, protocol)
+                assessed_services.add((service["uid"], service_port, protocol))
+                facts = {
+                    "service": service,
+                    "conntrack_only": True,
+                    "source_pod_uid": None,
+                }
+                local_backend = add_endpoint_evidence(
+                    facts, entry, service_port, protocol
+                )
                 yield translation_row(
                     entry,
                     protocol,
                     "No matching socket owner",
                     limitation,
-                    service=service,
-                    conntrack_only=True,
+                    pod_uid=local_backend,
+                    **facts,
                 )
 
     unassessed = set()

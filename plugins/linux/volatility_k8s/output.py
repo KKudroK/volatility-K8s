@@ -1,6 +1,7 @@
 """Typed evidence rows shared by the workload analyses."""
 
 import json
+import re
 from typing import NamedTuple, Union
 
 from volatility3.framework import interfaces, renderers
@@ -57,12 +58,20 @@ STRUCTURED_FIELDS = {
     "file_recovery": {"file"},
     "pod_network_topology": {"sandbox", "namespace", "interface"},
     "socket_connections": {"socket"},
-    "dns_service_discovery": {"response"},
-    "service_traffic_path": {"backend", "backend_candidate", "conntrack_translation"},
+    "dns_service_discovery": {"response", "dns_record", "negative_response"},
+    "service_traffic_path": {
+        "backend",
+        "backend_candidate",
+        "conntrack_translation",
+        "ipvs_virtual_service",
+        "ipvs_destination",
+        "service_rule",
+    },
 }
 PROVENANCE_KEYS = frozenset(
     {
         "basis",
+        "backend_pod_local",
         "evidence",
         "issues",
         "location",
@@ -104,6 +113,19 @@ def public_text(row):
     if isinstance(value, str) and row.field in STRUCTURED_FIELDS.get(row.item, ()):
         original = json.loads(value)
         payload = public_payload(original)
+        if (
+            row.item == "service_traffic_path"
+            and row.field
+            in (
+                "ipvs_virtual_service",
+                "ipvs_destination",
+                "service_rule",
+            )
+            and isinstance(payload.get("detail"), str)
+        ):
+            payload["detail"] = re.sub(
+                r", [\w ]+ VA 0x[0-9a-fA-F]+", "", payload["detail"]
+            )
         if row.item == "dns_service_discovery":
             payload.pop("sha256", None)
         if (
@@ -127,6 +149,23 @@ def pod_grid(rows) -> renderers.TreeGrid:
         ],
         ((0, row) for row in rows),
     )
+
+
+def scoped_rows(rows, pod):
+    for row in rows:
+        if row.field == "file_address":
+            continue
+        if pod is None or row.pod_uid == pod:
+            yield row
+        elif (
+            row.item == "service_traffic_path"
+            and row.field in ("backend", "conntrack_translation")
+            and isinstance(row.text_value, str)
+        ):
+            value = json.loads(row.text_value)
+            if value.get("backend_pod_uid") == pod and value.get("backend_pod_local"):
+                na = renderers.NotApplicableValue()
+                yield row._replace(pod_uid=pod, container_id=na, host_pid=na)
 
 
 def tree_grid(rows, pod=None) -> renderers.TreeGrid:
@@ -156,7 +195,6 @@ def tree_grid(rows, pod=None) -> renderers.TreeGrid:
                     row.status,
                 ),
             )
-            for row in rows
-            if row.field != "file_address" and (pod is None or row.pod_uid == pod)
+            for row in scoped_rows(rows, pod)
         ),
     )

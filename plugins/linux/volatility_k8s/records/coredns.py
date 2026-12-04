@@ -5,8 +5,8 @@ import ipaddress
 import re
 import struct
 from bisect import bisect_right
-from dataclasses import dataclass
-from typing import Tuple, Union
+from dataclasses import dataclass, replace
+from typing import Optional, Tuple, Union
 
 from volatility3.framework import exceptions
 from volatility3.framework.layers import scanners
@@ -14,6 +14,26 @@ from volatility3.framework.layers import scanners
 _HEADER = struct.Struct("!6H")
 _QUESTION = struct.Struct("!2H")
 _RR = struct.Struct("!HHIH")
+RECORD_TYPES = {
+    1: "A",
+    5: "CNAME",
+    12: "PTR",
+    16: "TXT",
+    28: "AAAA",
+    33: "SRV",
+    255: "ANY",
+}
+NEGATIVE_TYPES = {
+    2: "NS",
+    6: "SOA",
+    15: "MX",
+    35: "NAPTR",
+    43: "DS",
+    48: "DNSKEY",
+    64: "SVCB",
+    65: "HTTPS",
+    257: "CAA",
+}
 _ADDRESS_SIZE = {1: 4, 28: 16}
 # RR types with domain RDATA defined by RFC 1035 and related DNS records.
 _NAME_ONLY = {2, 3, 4, 5, 7, 8, 9, 12, 39}
@@ -25,6 +45,7 @@ _SERVICE_LABEL = b"\x03svc"
 # the broader scan to named DNS components and still validate the full message.
 _SERVER_HEADER = (
     rb"(?:[\x80\x81\x84\x85][\x00\x10\x20\x30\x80\x90\xa0\xb0]\x00\x01(?!\x00\x00).{6}"
+    rb"|[\x80\x81\x84\x85][\x03\x13\x23\x33\x83\x93\xa3\xb3]\x00\x01\x00\x00.{4}"
     rb"|[\x00\x01][\x00\x10\x20\x30]\x00\x01\x00{5}[\x00\x01])"
     rb"[\x01-\x3f][A-Za-z0-9_]"
 )
@@ -57,17 +78,32 @@ class SRVAnswer:
 
 
 @dataclass(frozen=True)
+class RecordAnswer:
+    name: str
+    type: int
+    answer: str
+    ttl: Optional[int]
+    strings: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class DNSMessage:
     id: int
     questions: Tuple[DNSQuestion, ...]
-    answers: Tuple[Union[DNSAnswer, SRVAnswer], ...]
+    answers: Tuple[Union[DNSAnswer, SRVAnswer, RecordAnswer], ...]
     length: int
     sha256: str
+    rcode: Optional[str] = None
+    framed: bool = False
 
 
 def _positive_response(flags):
     # QR is set; opcode, truncation, reserved bit and RCODE are zero.
     return flags & 0xFA4F == 0x8000
+
+
+def _negative_response(flags, qd, an):
+    return flags & 0xFA4F == 0x8003 and qd == 1 and an == 0
 
 
 def _query_header(flags, qd, an, ns, ar):
@@ -130,21 +166,49 @@ def _valid_domain_rdata(data, pos, end, typ, boundaries):
     return True
 
 
-def parse_response(data):
-    """Decode a positive standard address response at offset zero of a preview."""
-    data = data[:_MAX_MESSAGE]
+def _txt(data, pos, end):
+    if not 0 < end - pos <= 4096:
+        raise ValueError("invalid TXT size")
+    strings = []
+    while pos < end:
+        size = data[pos]
+        pos += 1
+        if pos + size > end or any(
+            not 32 <= ch <= 126 for ch in data[pos : pos + size]
+        ):
+            raise ValueError("invalid TXT string")
+        strings.append(data[pos : pos + size].decode("ascii"))
+        pos += size
+    return tuple(strings)
+
+
+def parse_response(data, *, exact=False):
+    """Decode complete sections. A negative answer requires an exact buffer."""
+    if len(data) > _MAX_MESSAGE:
+        return None
     try:
         ident, flags, qd, an, ns, ar = _HEADER.unpack_from(data)
-        if not _positive_response(flags) or qd != 1 or not an:
+        negative = _negative_response(flags, qd, an)
+        if not negative and (not _positive_response(flags) or qd != 1 or not an):
             return None
         # Only validated question, owner and domain RDATA offsets can be targets.
         boundaries = set()
         qname, pos = _name(data, _HEADER.size, boundaries)
         qtype, qclass = _QUESTION.unpack_from(data, pos)
-        if qname == "." or qclass != 1 or qtype not in (1, 28, 33, 255):
+        if (
+            qname == "."
+            or qclass != 1
+            or not qtype
+            or (not negative and qtype not in RECORD_TYPES)
+        ):
+            return None
+        if negative and not re.fullmatch(
+            r"(?:[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?\.){2,}", qname
+        ):
             return None
         pos += _QUESTION.size
         answers = []
+        owners = {qname}
         opt_seen = False
         for section, count in enumerate((an, ns, ar)):
             for _ in range(count):
@@ -168,25 +232,49 @@ def parse_response(data):
                     ):
                         return None
                     opt_seen = True
-                if cls == 1 and typ in _ADDRESS_SIZE:
-                    if length != _ADDRESS_SIZE[typ]:
-                        return None
-                    if section == 0 and name == qname and qtype in (typ, 255):
-                        address = str(ipaddress.ip_address(data[pos:end]))
-                        answers.append(DNSAnswer(name, address, typ, ttl))
+                if cls == 1 and typ in _ADDRESS_SIZE and length != _ADDRESS_SIZE[typ]:
+                    return None
+                if cls == 1 and typ != 41 and ttl > 0x7FFFFFFF:
+                    return None
                 if (
-                    section == 0
-                    and name == qname
-                    and cls == 1
-                    and typ == 33
-                    and qtype in (33, 255)
+                    cls == 1
+                    and section == 0
+                    and name in owners
+                    and (
+                        qtype in (typ, 255)
+                        or typ == 5
+                        or (name != qname and typ in _ADDRESS_SIZE)
+                    )
                 ):
-                    priority, weight, port = struct.unpack_from("!3H", data, pos)
-                    target, _ = _name(data, pos + 6, boundaries, end)
-                    answers.append(SRVAnswer(name, priority, weight, port, target, ttl))
+                    if typ in _ADDRESS_SIZE:
+                        answers.append(
+                            DNSAnswer(
+                                name, str(ipaddress.ip_address(data[pos:end])), typ, ttl
+                            )
+                        )
+                    elif typ == 33:
+                        priority, weight, port = struct.unpack_from("!3H", data, pos)
+                        target, _ = _name(data, pos + 6, boundaries, end)
+                        answers.append(
+                            SRVAnswer(name, priority, weight, port, target, ttl)
+                        )
+                    elif typ in (5, 12):
+                        target, _ = _name(data, pos, boundaries, end)
+                        answers.append(RecordAnswer(name, typ, target, ttl))
+                        if typ == 5:
+                            owners.add(target)
+                    elif typ == 16:
+                        strings = _txt(data, pos, end)
+                        answers.append(
+                            RecordAnswer(name, typ, " ".join(strings), ttl, strings)
+                        )
                 pos = end
     except (struct.error, ValueError):
         return None
+    if (exact or negative) and pos != len(data):
+        return None
+    if negative:
+        answers.append(RecordAnswer(qname, qtype, "NXDOMAIN", None))
     if answers:
         return DNSMessage(
             ident,
@@ -194,6 +282,7 @@ def parse_response(data):
             tuple(answers),
             pos,
             hashlib.sha256(data[:pos]).hexdigest(),
+            "NXDOMAIN" if negative else None,
         )
 
 
@@ -206,7 +295,7 @@ def parse_query(data):
             return None
         name, pos = _name(data, _HEADER.size, set())
         typ, cls = _QUESTION.unpack_from(data, pos)
-        if name == "." or cls != 1 or typ not in (1, 28, 33, 255):
+        if name == "." or cls != 1 or typ not in RECORD_TYPES:
             return None
         pos += _QUESTION.size
         if ar:
@@ -240,6 +329,7 @@ def _candidate_offsets(prefix, queries=False):
         _, flags, qd, an, ns, ar = _HEADER.unpack_from(prefix, offset)
         if not (
             (_positive_response(flags) and qd == 1 and an)
+            or _negative_response(flags, qd, an)
             or (queries and _query_header(flags, qd, an, ns, ar))
         ):
             continue
@@ -283,6 +373,44 @@ def _server_locations(context, layer, sections, starts):
                 yield anchor - 2, start + size
 
 
+def _frame_lengths(layer, address, start, available):
+    # TCP lengths and UDP headers can survive beside a DNS packet.
+    before = min(32, address - start)
+    try:
+        prefix = layer.read(address - before, before) if before else b""
+    except exceptions.InvalidAddressException:
+        return
+    if len(prefix) >= 8:
+        src, dst, size, _ = struct.unpack("!4H", prefix[-8:])
+        if src == 53 and dst and 8 < size <= available + 8:
+            yield size - 8
+    if len(prefix) >= 2:
+        yield int.from_bytes(prefix[-2:], "big")
+    if len(prefix) != 32:
+        return
+    # The E01 client keeps Python bytes returned by recv/read. A live 64-bit
+    # little-endian PyBytesObject has an independent size even after the
+    # transport header has been discarded. Verify the type before using it.
+    refs, type_ptr, size = struct.unpack_from("<QQq", prefix)
+    if (
+        not 0 < refs < 1 << 31
+        or not type_ptr
+        or type_ptr % 8
+        or not _HEADER.size < size <= min(_MAX_MESSAGE, available - 1)
+    ):
+        return
+    try:
+        name, base_size, item_size = struct.unpack("<3Q", layer.read(type_ptr + 24, 24))
+        if (
+            (base_size, item_size) == (33, 1)
+            and layer.read(name, 6) == b"bytes\0"
+            and layer.read(address + size, 1) == b"\0"
+        ):
+            yield size
+    except exceptions.InvalidAddressException:
+        return
+
+
 def scan(context, layer, sections, *, queries=False, server=False):
     """Yield fully resident DNS messages at validated process addresses."""
     sections = sorted(sections)
@@ -298,22 +426,44 @@ def scan(context, layer, sections, *, queries=False, server=False):
             continue
         seen.add(address)
         try:
-            preview = layer.read(address, min(section_end - address, 512), pad=True)
+            available = section_end - address
+            start = starts[bisect_right(starts, address) - 1]
+            preview = layer.read(address, min(available, 512), pad=True)
             message = parse_response(preview) or (
                 parse_query(preview) if queries else None
             )
-            if message is None and len(preview) < section_end - address:
-                preview = layer.read(
-                    address, min(section_end - address, _MAX_MESSAGE), pad=True
-                )
-                message = parse_response(preview) or (
-                    parse_query(preview) if queries else None
-                )
-            if message is None:
+            lengths = (
+                set(_frame_lengths(layer, address, start, available))
+                if message is None or message.answers
+                else set()
+            )
+            if not message and len(preview) >= _HEADER.size:
+                _, flags, qd, an, _, _ = _HEADER.unpack_from(preview)
+                if _negative_response(flags, qd, an):
+                    for length in sorted(lengths):
+                        if _HEADER.size < length <= min(available, _MAX_MESSAGE):
+                            message = parse_response(
+                                layer.read(address, length, pad=True), exact=True
+                            )
+                            if message:
+                                break
+                elif len(preview) < available:
+                    preview = layer.read(
+                        address, min(available, _MAX_MESSAGE), pad=True
+                    )
+                    message = parse_response(preview) or (
+                        parse_query(preview) if queries else None
+                    )
+            if not message:
                 continue
-            # A padded preview can cross absent pages. Require the actual bytes.
-            if layer.read(address, message.length) != preview[: message.length]:
+            framed = message.length in lengths
+            if message.rcode and not framed:
                 continue
+            # Padded previews may cross absent pages. Verify the entire claimed message.
+            resident = layer.read(address, message.length)
+            if hashlib.sha256(resident).hexdigest() != message.sha256:
+                continue
+            message = replace(message, framed=framed)
         except exceptions.InvalidAddressException:
             continue
         yield address, message
