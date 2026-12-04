@@ -4,7 +4,11 @@ from collections import defaultdict
 from typing import NamedTuple, Optional
 
 from volatility3.plugins.linux.volatility_k8s import output
-from volatility3.plugins.linux.volatility_k8s.analysis import volumes, workloads
+from volatility3.plugins.linux.volatility_k8s.analysis import (
+    storage,
+    volumes,
+    workloads,
+)
 from volatility3.plugins.linux.volatility_k8s.kernel import mounts
 
 MISSING = volumes.MISSING
@@ -77,12 +81,14 @@ class Mounted(NamedTuple):
     propagation: str
     hosts: tuple
     exposure: str
+    claim: Optional[str] = None
 
     @property
     def display_volume(self):
-        if self.kind == "PVC" and not self.hosts:
-            return f"{self.volume} (declared)"
-        return self.volume
+        label = self.volume
+        if self.claim and self.claim != self.volume:
+            label += f" (PVC: {self.claim})"
+        return label + " (declared)" if self.volume != "-" and not self.hosts else label
 
 
 class OpenFile(NamedTuple):
@@ -147,7 +153,7 @@ def observed_mounts(metadata, records, uid, namespace, observed, labels):
             hosts = volumes.verified_hosts(uid, name, kind, source, pv, spec, data)
             subpath = spec.get("subPathExpr") or spec.get("subPath")
             if spec.get("subPathExpr"):
-                subpath = "subPathExpr=" + subpath
+                subpath = f"subPathExpr={subpath} ({spec.get('resolvedSubPath') or 'unresolved'})"
             exposure = kind if kind == "hostPath" else ""
             for backing in ("hostPath", "local"):
                 if backing in pv.get("spec", {}):
@@ -160,20 +166,17 @@ def observed_mounts(metadata, records, uid, namespace, observed, labels):
                     cid,
                     labels.get(cid, cid),
                     output.cell(data["path"]),
-                    output.cell(name)
-                    if hosts or kind == "persistentVolumeClaim"
-                    else "-",
-                    "PVC"
-                    if kind == "persistentVolumeClaim"
-                    else kind
-                    if hosts
-                    else "-",
+                    output.cell(name) if name else "-",
+                    "PVC" if kind == "persistentVolumeClaim" else kind or "-",
                     "RO" if data["read_only"] else "RW",
                     output.cell(data["mount_root"]),
                     output.cell(subpath),
                     propagation(getattr(mount.info, "fields", None)),
                     tuple(map(output.cell, hosts)),
                     exposure if hosts else "",
+                    source.get("claimName")
+                    if kind == "persistentVolumeClaim"
+                    else None,
                 ),
                 pv.get("metadata", {}).get("uid") if confirmed and hosts else None,
             )
@@ -181,10 +184,12 @@ def observed_mounts(metadata, records, uid, namespace, observed, labels):
 
 def opened_file(record, data, mount, container):
     raw_path = data.get("visible_path") or data.get("path")
+    if storage.anonymous_path(data.get("path")):
+        raw_path, mount = data["path"], None
     path = output.cell(raw_path) if raw_path else MISSING
     if data.get("deleted"):
         path_status = "DELETED"
-    elif data.get("visible_path"):
+    elif data.get("visible_path") and not storage.anonymous_path(raw_path):
         path_status = "VISIBLE"
     elif raw_path:
         path_status = "RECOVERED PATH"
@@ -227,8 +232,14 @@ def peer_name(member, uid, identities):
 
 def shared_lines(uid, identities, mount_groups, inode_groups):
     for group in mount_groups:
-        names = sorted({m.volume for m in group if m.hosts})
-        kinds = sorted({m.kind for m in group if m.hosts})
+        names = sorted(
+            {m.display_volume for m in group if m.hosts and m.volume != "-"}
+            or {m.display_volume for m in group if m.volume != "-"}
+        )
+        kinds = sorted(
+            {m.kind for m in group if m.hosts and m.kind != "-"}
+            or {m.kind + " (declared)" for m in group if m.kind != "-"}
+        )
         yield "Volume: " + (", ".join(names) or MISSING)
         yield "  Type: " + (", ".join(kinds) or MISSING)
         yield from sorted(
@@ -296,15 +307,15 @@ def reports(metadata, index, observed, pod):
                 unreadable_fds[uid].add(output.cell(record.pid))
             for _, mount, data in observed.files.get(address, ()):
                 entry = mount_by_task.get((address, mount.vfs)) if mount else None
+                label = labels.get(record.owner.cid, record.owner.cid)
+                file = opened_file(record, data, entry, label)
                 if (
-                    entry
+                    file.mounted
                     and entry.path != "/"
                     and mount.info
                     and getattr(mount.info, "mnt_type", None) not in mounts.VIRTUAL_FS
                 ):
                     storage_roots.add(("root", mount.sb, mount.root_dentry))
-                label = labels.get(record.owner.cid, record.owner.cid)
-                file = opened_file(record, data, entry, label)
                 pod_files[uid].append(file)
                 if data["superblock"] and data["inode_va"]:
                     files_by_inode[data["superblock"], data["inode_va"]].add(file)
@@ -314,7 +325,7 @@ def reports(metadata, index, observed, pod):
         for uid in {member.uid for member in group}:
             shared_mounts[uid].append(group)
     for (_, inode), group in files_by_inode.items():
-        if len({(file.pid, file.fd) for file in group}) > 1:
+        if len({(file.uid, file.cid) for file in group}) > 1:
             for uid in {member.uid for member in group}:
                 shared_files[uid].append((inode, group))
 

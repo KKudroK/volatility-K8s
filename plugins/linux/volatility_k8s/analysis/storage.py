@@ -1,6 +1,7 @@
 """Regular-file evidence derived from the shared FD observations."""
 
 import json
+import re
 import stat
 from collections import defaultdict
 
@@ -134,6 +135,53 @@ def binding_values(name, claim, volume):
     return result
 
 
+def mount_subpath(mp, container, pod, spec):
+    """Resolve Kubernetes $(VAR) and $$ using evidence from this container."""
+    expr = mp.get("subPathExpr")
+    if not expr:
+        return {"sub_path": mp["subPath"]} if mp.get("subPath") else {}
+    if not isinstance(expr, str):
+        return {"sub_path_expr": expr, "sub_path": None}
+    env = {}
+    fields = {
+        "metadata.name": pod["metadata"].get("name"),
+        "metadata.namespace": pod["metadata"].get("namespace"),
+        "metadata.uid": pod["metadata"].get("uid"),
+        "spec.nodeName": spec.get("nodeName"),
+        "status.podIP": (pod.get("status") or {}).get("podIP"),
+    }
+
+    def expand(value):
+        missing = set()
+
+        def replace(match):
+            key = match.group(1)
+            if key is None:
+                return "$"
+            if key not in env:
+                missing.add(key)
+                return match.group()
+            return env[key]
+
+        resolved = re.sub(r"\$\$|\$\(([^()]*)\)", replace, value)
+        return resolved if not missing else None
+
+    for item in container.get("env") or ():
+        if not isinstance(item, dict) or not item.get("name"):
+            continue
+        ref = (item.get("valueFrom") or {}).get("fieldRef") or {}
+        value = item.get("value")
+        value = (
+            expand(value)
+            if isinstance(value, str)
+            else fields.get(ref.get("fieldPath"))
+        )
+        env.pop(item["name"], None)
+        if isinstance(value, str):
+            env[item["name"]] = value
+    return {"sub_path_expr": expr, "sub_path": expand(expr)}
+
+
 def declarations(record, metadata):
     uid, cid = record.owner.uid, record.owner.cid
     pod = metadata.pods.get(uid)
@@ -165,8 +213,6 @@ def declarations(record, metadata):
         kind = unique(
             k for k, value in volume.items() if k != "name" and isinstance(value, dict)
         )
-        if not kind:
-            continue
         data = {
             "volume_name": volume["name"],
             "volume_type": kind,
@@ -184,10 +230,7 @@ def declarations(record, metadata):
                 data["declared_binding"] = declared_binding
         elif kind == "hostPath":
             data["declared_host_path"] = volume[kind].get("path")
-        if mp.get("subPathExpr"):
-            data["sub_path_expr"] = mp["subPathExpr"]
-        elif mp.get("subPath"):
-            data["sub_path"] = mp["subPath"]
+        data.update(mount_subpath(mp, container, pod, spec))
         paths[mp.get("mountPath")].append(data)
     return {path: v[0] for path, v in paths.items() if path and len(v) == 1}
 
@@ -198,7 +241,7 @@ def declared_source_path(data):
     if (
         not isinstance(base, str)
         or not base.startswith("/")
-        or data.get("sub_path_expr")
+        or (data.get("sub_path_expr") and not data.get("sub_path"))
     ):
         return None
     parts = base[1:].rstrip("/").split("/") if base != "/" else []
@@ -210,6 +253,29 @@ def declared_source_path(data):
     if all(component(part) for part in parts):
         return "/" + "/".join(parts)
     return None
+
+
+def canonical_host_path(path):
+    """Compare host aliases on merged-/usr systems at component boundaries."""
+    head = path.split("/", 2)
+    if len(head) > 1 and not head[0] and head[1] in {"bin", "sbin", "lib", "lib64"}:
+        return "/usr" + path
+    return path
+
+
+def host_path_aliases(expected, aliases):
+    if expected is None:
+        return []
+    canonical = canonical_host_path(expected)
+    return [
+        a for a in aliases if isinstance(a, str) and canonical_host_path(a) == canonical
+    ]
+
+
+def anonymous_path(path):
+    return isinstance(path, str) and path.startswith(
+        ("memfd:", "pipe:[", "anon_inode:", "socket:[")
+    )
 
 
 def file_identity(inode, mask):
@@ -235,6 +301,8 @@ def observed_file(fd, tree, mask, access_report=False):
         mount = None
     deleted = read(lambda: bool(is_unlinked(fd.file, fd.inode)))
     path = fd_path(fd.path, deleted)
+    if anonymous_path(path):
+        mount = None
     flags = read(lambda: int(fd.file.f_flags))
     data = dict(
         fd=fd.number,
@@ -256,6 +324,9 @@ def observed_file(fd, tree, mask, access_report=False):
 
 class Observations:
     def __init__(self, index, catalog, metadata, files, *, access_report=False):
+        from volatility3.plugins.linux.volatility_k8s.analysis import volumes
+
+        self.metadata = metadata
         self.mounts, self.files, self.errors = (
             defaultdict(list),
             defaultdict(list),
@@ -296,11 +367,21 @@ class Observations:
                     superblock=m.sb,
                     **declared.get(path, {}),
                 )
+                if not access_report and not data.get("volume_type") and aliases:
+                    mp = {
+                        "name": data.get("volume_name"),
+                        "subPath": data.get("sub_path"),
+                        "subPathExpr": data.get("sub_path_expr"),
+                        "resolvedSubPath": data.get("sub_path"),
+                    }
+                    source = unique(set(volumes.kernel_sources(owner[0], mp, data)))
+                    if source:
+                        data["volume_name"], data["volume_type"] = source
                 if data.get("declared_host_path"):
                     # PID 1 must reach this exact (superblock, root dentry) at
                     # the PV source. A Pod mountPath alone survives an overmount.
                     expected = declared_source_path(data)
-                    matched = expected is not None and expected in aliases
+                    matched = host_path_aliases(expected, aliases)
                     data["declared_host_path_visible"] = True if matched else None
                 self.mounts[address].append((m, data))
                 if not access_report:
@@ -329,6 +410,7 @@ class Observations:
                     if (
                         data["superblock"]
                         and data["deleted"] is False
+                        and not anonymous_path(data["path"])
                         and not access_report
                     ):
                         data["host_aliases"] = catalog.aliases(
@@ -345,8 +427,6 @@ class Observations:
 
         # Resolve a recreated claim only after every mount for this Pod volume
         # is available. Sharing then uses the same generation as --pod-volumes.
-        from volatility3.plugins.linux.volatility_k8s.analysis import volumes
-
         groups = defaultdict(list)
         for address, values in self.mounts.items():
             uid = index[address].owner.uid
@@ -355,6 +435,7 @@ class Observations:
                 if claim_name:
                     mp = {
                         "subPath": data.get("sub_path"),
+                        "resolvedSubPath": data.get("sub_path"),
                         "subPathExpr": data.get("sub_path_expr"),
                     }
                     groups[uid, data["volume_name"], claim_name].append(

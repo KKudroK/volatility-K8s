@@ -75,21 +75,21 @@ def artifact_groups(found, mounts_by_task, labels, mount_data):
             mounts_by_task.get((record.task.vol.offset, mount.vfs)) if mount else None
         )
         path = info.get("path") or MISSING
-        inode = (result["superblock"], result["inode_va"]) if result else None
-        layer = recovery.OVERLAY_LAYERS.get(info["origin"])
-        if layer is None and mounted and mounted.hosts:
-            layer = mounted.kind
-        if layer is None:
-            data = (
-                mount_data.get((record.task.vol.offset, mount.vfs), {}) if mount else {}
-            )
-            fs = data.get("fs_type")
-            if fs == "overlay" and mounted and mounted.path == "/":
-                layer = "OverlayFS root"
-            else:
-                layer = f"{fs} mount" if fs else MISSING
+        identity = result or info
+        inode = (
+            (identity["superblock"], identity["inode_va"])
+            if identity.get("inode_va") is not None
+            else None
+        )
+        data = mount_data.get((record.task.vol.offset, mount.vfs), {}) if mount else {}
+        layer = recovery.storage_layer(info, mounted, data)
         deleted = info.get("deleted", False)
-        key = (cid, path, inode, mounted, layer, deleted)
+        failure = (
+            (item.error, item.location if inode is None else None)
+            if item.error
+            else None
+        )
+        key = (cid, path, inode, mounted, layer, deleted, failure)
         if key not in groups:
             groups[key] = {
                 "container": labels.get(cid, cid),
@@ -97,8 +97,13 @@ def artifact_groups(found, mounts_by_task, labels, mount_data):
                 "descriptors": set(),
                 "scopes": set(),
                 "backing": set(),
+                "error": item.error,
+                "locations": set(),
+                "inode": inode,
             }
         group = groups[key]
+        if item.error:
+            group["locations"].add(item.location)
         if "fd" in info:
             group["descriptors"].add((record.pid, info["fd"]))
         group["scopes"].add(info.get("path_scope", "container"))
@@ -135,6 +140,12 @@ def artifact_details(cid, name, mounted, layer, deleted, group):
                 ),
             )
         )
+    if group["error"]:
+        summary.append(("Read/export error", output.printable(group["error"])))
+        summary.append(("Location", ", ".join(sorted(group["locations"]))))
+    if group["inode"]:
+        sb, address = group["inode"]
+        summary.append(("Inode identity", f"superblock {sb:#x}, inode VA {address:#x}"))
     if result:
         summary.extend(
             (
@@ -168,7 +179,7 @@ def artifact_details(cid, name, mounted, layer, deleted, group):
 
 def volume_file_members(groups):
     by_inode = defaultdict(set)
-    for (_, _, inode, mount, _, _), group in groups.items():
+    for (_, _, inode, mount, _, _, _), group in groups.items():
         if inode and mount and mount.hosts:
             by_inode[mount.volume, inode].add((group["container"], mount.path))
     return by_inode
@@ -201,19 +212,20 @@ def artifact_sections(groups, name, container_roots):
     table, details, attribution = [], [], []
     by_path = defaultdict(list)
     for key, group in groups.items():
-        cid, path, *_ = key
-        by_path[path, cid].append((key, group))
-    for (path, cid), variants in sorted(by_path.items()):
-        outcomes, trees = {}, {}
+        by_path[key[1]].append((key, group))
+    for path, variants in sorted(by_path.items()):
+        outcomes, trees = defaultdict(set), {}
         details.append(f"{'File Path':<19}: {output.printable(path)}")
-        for (_, _, inode, mounted, layer, deleted), group in variants:
+        for (cid, _, inode, mounted, layer, deleted, _), group in variants:
             result = group["result"]
             recovered = (
                 f"{result['recovered_bytes']}/{result['file_size']}"
                 if result
                 else MISSING
             )
-            outcomes[recovered, status(result)] = None
+            inodes = outcomes[recovered, status(result)]
+            if inode is not None:
+                inodes.add(inode)
             details.extend(
                 (*artifact_details(cid, name, mounted, layer, deleted, group), "")
             )
@@ -233,9 +245,12 @@ def artifact_sections(groups, name, container_roots):
         table.append(
             (
                 output.cell(path),
-                group["container"],
+                ", ".join(sorted({group["container"] for _, group in variants})),
                 ", ".join(count for count, _ in outcomes),
-                ", ".join(state for _, state in outcomes),
+                ", ".join(
+                    f"{state} ({len(inodes)} inodes)" if len(inodes) > 1 else state
+                    for (_, state), inodes in outcomes.items()
+                ),
             )
         )
         for tree in trees:

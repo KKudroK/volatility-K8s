@@ -4,6 +4,7 @@ import re
 from collections import defaultdict
 
 from volatility3.plugins.linux.volatility_k8s import output
+from volatility3.plugins.linux.volatility_k8s.kernel import mounts as kernel_mounts
 from volatility3.plugins.linux.volatility_k8s.records import containerd
 from volatility3.plugins.linux.volatility_k8s.analysis import (
     inspection,
@@ -20,8 +21,10 @@ PLUGINS = {
     "secret": "secret",
     "projected": "projected",
     "downwardAPI": "downward-api",
+    "nfs": "nfs",
     "csi": "csi",
 }
+KUBELET_VOLUME_KINDS = {v: k for k, v in PLUGINS.items() if k != "csi"}
 
 
 def source_of(volume):
@@ -30,6 +33,13 @@ def source_of(volume):
 
 
 def describe_source(kind, src, namespace):
+    if kind == "nfs":
+        return f"{src.get('server') or MISSING}:{src.get('path') or MISSING}"
+    if kind == "ephemeral" and "volumeClaimTemplate" in src:
+        template = src.get("volumeClaimTemplate") or {}
+        return "volumeClaimTemplate" + (
+            f" {output.printable(template)}" if template else ""
+        )
     if kind == "persistentVolumeClaim":
         return (
             f"{namespace}/{src['claimName']}"
@@ -67,14 +77,13 @@ def pod_declarations(metadata, uid):
     latest = inspection.latest(candidates)
     # A wire/API spec preserves omitted defaults. Prefer it over a subset
     # projected from the Go object when both describe this revision.
-    specs = [o["spec"] for o in latest if isinstance(o.get("spec"), dict)] or [
-        o["_inspection_spec"]
-        for o in latest
-        if isinstance(o.get("_inspection_spec"), dict)
-    ]
-    volumes, mounts = defaultdict(list), defaultdict(list)
     wire_spec = any(isinstance(o.get("spec"), dict) for o in latest)
-    for spec in specs:
+    volumes, mounts = defaultdict(list), defaultdict(list)
+    resolved_paths = defaultdict(set)
+    for obj in latest:
+        spec = obj.get("spec" if wire_spec else "_inspection_spec")
+        if not isinstance(spec, dict):
+            continue
         for vol in inspection.dict_items(spec.get("volumes")):
             if vol.get("name"):
                 pvc = vol.get("persistentVolumeClaim")
@@ -86,19 +95,27 @@ def pod_declarations(metadata, uid):
                 for mp in inspection.dict_items(container.get("volumeMounts")):
                     if container.get("name") and mp.get("mountPath") and mp.get("name"):
                         normalized = dict(mp)
+                        key = (container["name"], mp["mountPath"])
+                        if mp.get("subPathExpr"):
+                            resolved = storage.mount_subpath(mp, container, obj, spec)[
+                                "sub_path"
+                            ]
+                            if resolved is not None:
+                                resolved_paths[key].add(resolved)
                         if wire_spec:
                             normalized.setdefault("readOnly", False)
-                            for key in ("subPath", "subPathExpr"):
-                                normalized.setdefault(key, "")
-                        mounts[container["name"], mp["mountPath"]].append(normalized)
+                            for field in ("subPath", "subPathExpr"):
+                                normalized.setdefault(field, "")
+                        mounts[key].append(normalized)
 
     def agreed(values):
         return values[0] if all(v == values[0] for v in values) else {}
 
-    return (
-        {name: agreed(values) for name, values in volumes.items()},
-        {key: agreed(values) for key, values in mounts.items()},
-    )
+    paths = {key: agreed(values) for key, values in mounts.items()}
+    for key, mp in paths.items():
+        if mp.get("subPathExpr"):
+            mp["resolvedSubPath"] = storage.unique(resolved_paths[key])
+    return {name: agreed(values) for name, values in volumes.items()}, paths
 
 
 def verified_hosts(uid, name, kind, src, pv, mp, data):
@@ -110,16 +127,18 @@ def verified_hosts(uid, name, kind, src, pv, mp, data):
         )
         src = spec.get(kind, {})
         name = pv.get("metadata", {}).get("name")
-    aliases = data["host_aliases"]
+    aliases = data.get("host_aliases") or ()
     sub = {
-        "sub_path": mp.get("subPath") or None,
+        "sub_path": mp.get("resolvedSubPath")
+        if mp.get("subPathExpr")
+        else mp.get("subPath") or None,
         "sub_path_expr": mp.get("subPathExpr"),
     }
     if kind in ("local", "hostPath"):
         expected = storage.declared_source_path(
             {"declared_host_path": src.get("path"), **sub}
         )
-        return [expected] if expected in aliases else []
+        return storage.host_path_aliases(expected, aliases)
     if not name or kind not in PLUGINS:
         return []
     if (
@@ -153,17 +172,38 @@ def claim_resources(metadata, namespace, name):
 
 def mounted_claim_resources(metadata, namespace, name, uid, vol, src, observations):
     claim, pv, confirmed = claim_resources(metadata, namespace, name)
-    if claim or not observations:
+    readable = [(mp, data) for mp, data in observations if data.get("host_aliases")]
+    if not readable:
+        return claim, pv, confirmed
+
+    def matches(candidate, mp, data):
+        return verified_hosts(
+            uid, vol, "persistentVolumeClaim", src, candidate, mp, data
+        )
+
+    if claim:
+        spec = pv.get("spec", {})
+        # CSI drivers need not expose a local host directory. A kubelet CSI
+        # mount directory, when visible, does identify the mounted PV by name.
+        comparable = any(
+            (spec.get(k) or {}).get("path") for k in ("local", "hostPath")
+        ) or (
+            (spec.get("csi") or {}).get("driver")
+            and any(
+                f"/pods/{uid}/volumes/kubernetes.io~csi/" in alias
+                for _, data in readable
+                for alias in data["host_aliases"]
+            )
+        )
+        if confirmed and comparable:
+            confirmed = any(matches(pv, mp, data) for mp, data in readable)
         return claim, pv, confirmed
     # A recreated claim can leave both generations in memory. Require the
     # mounted backing path, the PVC target name, and the reverse immutable UID.
     candidates = []
     for candidate in metadata.pvcs:
         c, p = storage.bound_resources(namespace, name, [candidate], metadata.pvs)
-        if p and all(
-            verified_hosts(uid, vol, "persistentVolumeClaim", src, p, mp, data)
-            for mp, data in observations
-        ):
+        if p and all(matches(p, mp, data) for mp, data in readable):
             candidates.append((c, p, True))
     return storage.unique(candidates) or (claim, pv, confirmed)
 
@@ -174,7 +214,7 @@ def mounted_pv_name(uid, namespace, claim_name, observations):
     local_suffix = f"_{namespace}_{claim_name}"
     names = set()
     for data in observations:
-        for path in (*data["host_aliases"], data.get("mount_root")):
+        for path in (*(data.get("host_aliases") or ()), data.get("mount_root")):
             if not isinstance(path, str):
                 continue
             base, sep, leaf = path.rpartition("/")
@@ -255,30 +295,46 @@ def observed_mounts(metadata, uid, records, observed):
     return paths
 
 
-def kernel_volumes(uid, observed, volumes, mounts):
-    # A Pod-owned kubelet volume directory remains useful if its PodSpec was
-    # paged out. A CSI directory can be named after a PV, not the Pod volume.
+def kernel_sources(uid, mp, data):
+    # A CSI directory can be named after the PV, not the Pod volume.
     marker = f"/pods/{uid}/volumes/kubernetes.io~"
-    plugins = {v: k for k, v in PLUGINS.items() if k != "csi"}
-    for key, values in observed.items():
-        if key in mounts:
+    for alias in data.get("host_aliases") or ():
+        _, sep, tail = alias.rpartition(marker)
+        if not sep:
             continue
-        found = set()
-        for data in values:
-            for alias in data["host_aliases"]:
-                _, sep, tail = alias.rpartition(marker)
-                parts = tail.split("/")
-                if sep and len(parts) == 2 and parts[0] in plugins and parts[1]:
-                    found.add((parts[1], plugins[parts[0]]))
+        plugin, _, leaf = tail.partition("/")
+        name = leaf.partition("/")[0]
+        if mp.get("name") and name != mp["name"]:
+            continue
+        kind = KUBELET_VOLUME_KINDS.get(plugin)
+        if kind and alias in verified_hosts(uid, name, kind, {}, {}, mp, data):
+            yield name, kind
+
+
+def kernel_volumes(uid, observed, volumes, mounts):
+    inferred = defaultdict(set)
+    for key, values in observed.items():
+        mp = mounts.get(key, {})
+        name = mp.get("name")
+        if key in mounts and (not name or source_of(volumes.get(name, {}))[0]):
+            continue
+        found = {source for data in values for source in kernel_sources(uid, mp, data)}
         if len(found) == 1:
-            name, kind = found.pop()
+            alias_name, kind = found.pop()
+            mounts.setdefault(key, {"name": alias_name})
+            inferred[alias_name].add(
+                (kind, all(d["fs_type"] == "tmpfs" for d in values))
+            )
+    for name, observations in inferred.items():
+        kinds = {k for k, _ in observations}
+        if len(kinds) == 1 and not source_of(volumes.get(name, {}))[0]:
+            kind = kinds.pop()
             src = (
                 {"medium": "Memory"}
-                if kind == "emptyDir" and all(d["fs_type"] == "tmpfs" for d in values)
+                if kind == "emptyDir" and all(mem for _, mem in observations)
                 else {}
             )
-            volumes.setdefault(name, {"name": name, kind: src})
-            mounts[key] = {"name": name}
+            volumes[name] = {"name": name, kind: src}
 
 
 def mapping_lines(branches, prefix=" "):
@@ -328,7 +384,6 @@ def reports(metadata, index, observed, pod):
         name = output.cell(pod_name.text_value)
         namespace = ns.text_value if isinstance(ns.text_value, str) else None
         volumes, mounts = pod_declarations(metadata, uid)
-        declared_containers = {container for container, _ in mounts}
         visible = observed_mounts(metadata, uid, records, observed)
         kernel_volumes(uid, visible, volumes, mounts)
         inventory_rows, mount_rows, details = [], set(), []
@@ -376,8 +431,13 @@ def reports(metadata, index, observed, pod):
             kind, src = source_of(volumes.get(vol, {}))
             values = visible.get((container, path), ())
             row = (output.cell(container), output.cell(vol), output.cell(path))
+            unresolved = (
+                f" (unresolved subPathExpr: {output.cell(mp['subPathExpr'])})"
+                if mp.get("subPathExpr") and not mp.get("resolvedSubPath")
+                else ""
+            )
             if not values:
-                mount_rows.add((*row, mount_access(mp, kind, src)))
+                mount_rows.add((*row, mount_access(mp, kind, src) + unresolved))
             for data in values:
                 access = "RO" if data["read_only"] else "RW"
                 pv, confirmed = claims.get(vol, ({}, False))
@@ -387,7 +447,7 @@ def reports(metadata, index, observed, pod):
                     display += " (visible mount)"
                 elif pv and not confirmed:
                     display += " (PV mount, binding unconfirmed)"
-                mount_rows.add((*row, display))
+                mount_rows.add((*row, display + unresolved))
                 container_mount = f"Container Mount: {row[0]} {row[2]} ({access})"
                 if hosts:
                     branch = volume_branches[vol]
@@ -397,23 +457,34 @@ def reports(metadata, index, observed, pod):
                         ] = {}
                 else:
                     branch = unverified.setdefault(container_mount, {})
-                    for host in data["host_aliases"] or [None]:
+                    for host in data.get("host_aliases") or [None]:
                         branch["Host Mount: " + output.cell(host)] = {}
         for (container, path), values in visible.items():
             if (
-                container in declared_containers
-                or (container, path) in mounts
+                (container, path) in mounts
                 or not path
+                or path
+                in ("/", "/proc", "/sys", "/dev", "/dev/pts", "/dev/mqueue", "/dev/shm")
             ):
                 continue
             for data in values:
+                if data["fs_type"] in kernel_mounts.VIRTUAL_FS or (
+                    data["fs_type"] == "tmpfs" and path.startswith(("/proc/", "/sys/"))
+                ):
+                    continue
                 access = "RO" if data["read_only"] else "RW"
+                runtime = path in (
+                    "/etc/hosts",
+                    "/etc/hostname",
+                    "/etc/resolv.conf",
+                    "/dev/termination-log",
+                )
                 mount_rows.add(
                     (
                         output.cell(container),
-                        MISSING,
+                        "runtime/kubelet" if runtime else MISSING,
                         output.cell(path),
-                        access + " (visible mount)",
+                        access if runtime else access + " (visible mount)",
                     )
                 )
         for branch in volume_branches.values():
