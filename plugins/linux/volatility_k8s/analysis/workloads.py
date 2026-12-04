@@ -438,10 +438,19 @@ def live_container_ids(records, *, require_attribution=False):
 
 
 def partial_container_evidence(unscoped, index, attempts, observations):
-    """Use incomplete or conflicting cgroup evidence only for inventory counts."""
+    """Corroborate container IDs for inventory counts without changing ownership."""
     linked, possible = defaultdict(set), defaultdict(set)
-    live, uncertain = live_container_ids(unscoped)
-    unscoped_ids = live | uncertain
+    incomplete, complete = [], []
+    for record in unscoped:
+        if record.owner.conflicting_cids or any(path.error for path in record.paths):
+            incomplete.append(record)
+        else:
+            complete.append(record)
+    live, uncertain = live_container_ids(incomplete)
+    incomplete_ids = live | uncertain
+    complete_live, complete_uncertain = live_container_ids(complete)
+    live.update(complete_live)
+    unscoped_ids = incomplete_ids | complete_live | complete_uncertain
     # A verified Pod path and a separate CID still need the same runtime/status join.
     scoped_live, _ = live_container_ids(
         r for r in index.values() if r.owner.pod_path and r.owner.cid
@@ -474,7 +483,10 @@ def partial_container_evidence(unscoped, index, attempts, observations):
                     states[uid, cid].update(entry.get("state", {}))
     for cid in cids:
         owners = claims[cid]
-        for uid in owners or {None}:
+        # A fully readable, unclaimed ID may be a standalone host container.
+        if not owners and cid in incomplete_ids:
+            possible[None].add(cid)
+        for uid in owners:
             key = uid, cid
             if (
                 len(owners) == 1
@@ -670,10 +682,7 @@ class Metadata:
         for record in index.values():
             if record.owner.status == "workload" or record.owner.pod_path:
                 tasks[record.owner.uid].append(record)
-            elif listing and (
-                record.owner.conflicting_cids
-                or (record.owner.cid and any(path.error for path in record.paths))
-            ):
+            elif listing and (record.owner.cid or record.owner.conflicting_cids):
                 unscoped.append(record)
         observations = dict(self.observations)
         for uid, obj in self.pods.items():
