@@ -1110,3 +1110,31 @@ def test_ready_from_exact_etcd_attempt_survives_newer_partial_go_pod():
     )
     assert row_ready([partial, startup]).status == "unknown"
     assert row_ready([etcd, partial, pod(6678, ready=False)]).text_value == "False"
+
+
+def test_etcd_scan_filters_unanchored_historical_pods_and_services(monkeypatch):
+    ghost_uid = "99999999-8888-7777-6666-555555555555"
+    live_meta = field(1, "live") + field(3, "test") + field(5, UID) + field(6, "10")
+    ghost_meta = (
+        field(1, "ghost") + field(3, "old-ns") + field(5, ghost_uid) + field(6, "5")
+    )
+    spec = field(2, field(1, "app") + field(2, IMAGE))
+    live_pod = envelope("Pod", field(1, live_meta) + field(2, spec))
+    ghost_pod = envelope("Pod", field(1, ghost_meta) + field(2, spec))
+    svc_meta = field(1, "ghost-svc") + field(3, "old-ns") + field(5, ghost_uid)
+    svc_spec = field(2, "10.96.1.2")
+    ghost_svc = envelope("Service", field(1, svc_meta) + field(2, svc_spec))
+    blob = live_pod + ghost_pod + ghost_svc
+    host = record(None, 2003, comm="etcd", owner=index.Ownership("host", None, None))
+    monkeypatch.setattr(w.utility, "array_to_string", str)
+    monkeypatch.setattr(k, "memory_sections", lambda *args: ([(0, len(blob))], [], []))
+    metadata = w.collect_metadata(
+        NS(layers={"etcd": Memory(blob)}),
+        None,
+        {1: record(), 2: host},
+        [],
+        inputs=w.MetadataInputs.for_items({"pod_details", "service_traffic_path"}),
+    )
+    assert UID in metadata.pods
+    assert ghost_uid not in metadata.pods
+    assert metadata.services == []

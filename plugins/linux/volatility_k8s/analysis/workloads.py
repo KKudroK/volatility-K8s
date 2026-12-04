@@ -1281,10 +1281,14 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
     for files in dbs.values():
         kine_resources(files, resources, seen, inputs.kinds)
     processes = (
-        {"kubelet", "kube-apiserver", "etcd", "kube-proxy", "coredns"}
+        {"kubelet", "kube-apiserver", "kube-proxy", "coredns"}
         if inputs.kinds
         else set()
     )
+    if "Pod" in inputs.kinds and pod_uids:
+        # etcd memory-maps its append-only MVCC bbolt DB; only recover Pods
+        # anchored to live kernel cgroup UIDs to avoid resurrecting deleted objects.
+        processes.add("etcd")
     if need_runtime:
         processes.add("containerd")
     if inputs.topology_report:
@@ -1302,14 +1306,19 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
             heap, exe, mapped = kubernetes.memory_sections(context, r.task, layer)
             if comm == "kubelet" and "Pod" in inputs.kinds:
                 kubelets.append((r.pid, layer, exe, heap))
+            scan_kinds = frozenset(("Pod",)) if comm == "etcd" else inputs.kinds
             for kind, obj, pos in kubernetes.memory_records(
                 context,
                 layer,
                 heap + mapped,
                 comm,
                 pod_uids,
-                inputs.kinds,
-                **({"sandbox_network": True} if inputs.topology_report else {}),
+                scan_kinds,
+                **(
+                    {"sandbox_network": True}
+                    if inputs.topology_report and comm != "etcd"
+                    else {}
+                ),
                 **({"pod_dns": True} if inputs.dns_report else {}),
                 **({"pod_security": True} if inputs.security else {}),
             ):
@@ -1337,10 +1346,20 @@ def collect_metadata(context, kernel, index, cached_files, *, inputs=MetadataInp
                 elif kind == "patch":
                     accept_resource(obj, "kubelet status patch", loc, resources, seen)
                 elif kind == "json":
+                    if (
+                        comm == "etcd"
+                        and obj.get("metadata", {}).get("uid") not in pod_uids
+                    ):
+                        continue
                     accept_resource(
                         obj, comm + " serialized " + obj["kind"], loc, resources, seen
                     )
                 else:
+                    if (
+                        comm == "etcd"
+                        and obj.get("metadata", {}).get("uid") not in pod_uids
+                    ):
+                        continue
                     accept_resource(
                         obj, comm + " runtime.Unknown", loc, resources, seen
                     )
