@@ -31,7 +31,7 @@ def read_process(context, record):
     fields = {
         row.field: row
         for row in execution.lineage(context, record)
-        if row.status == "observed"
+        if row.status == "observed" or (row.field == "argv" and row.status == "partial")
     }
     parent = fields.get("parent_pid")
     try:
@@ -43,6 +43,9 @@ def read_process(context, record):
     except (*kernel.READ_ERRORS, OverflowError, TypeError):
         started = None
     argv = fields.get("argv")
+    command = printable(shlex.join(json.loads(argv.text_value))) if argv else "-"
+    if argv and argv.status == "partial":
+        command += " ... [partial]"
     return Process(
         record.task.vol.offset,
         address,
@@ -52,7 +55,7 @@ def read_process(context, record):
         cell(workloads.comm_row(record).text_value),
         cell(fields["exe"].text_value) if "exe" in fields else "-",
         started.isoformat().replace("+00:00", "Z") if started else "-",
-        printable(shlex.join(json.loads(argv.text_value))) if argv else "-",
+        command,
     )
 
 

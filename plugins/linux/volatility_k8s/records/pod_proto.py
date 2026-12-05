@@ -9,6 +9,17 @@ whose fields Kubernetes flattens in JSON.
 from datetime import datetime, timedelta, timezone
 
 
+def varint(data, pos):
+    number = 0
+    for shift in range(0, 70, 7):
+        byte = data[pos]
+        pos += 1
+        number |= (byte & 127) << shift
+        if byte < 128:
+            return number, pos
+    raise ValueError("oversized protobuf varint")
+
+
 def signed(raw, bits):
     if type(raw) is not int or not 0 <= raw < 1 << 64:
         raise ValueError("invalid protobuf integer")
@@ -71,7 +82,16 @@ def project(record, schema, fields):
         entry = schema[number]
         name, shape = (entry, str) if isinstance(entry, str) else entry
         if isinstance(shape, list):
-            value = [decode(raw, shape[0]) for raw in raw_values]
+            value = []
+            for raw in raw_values:
+                if shape[0] in ("int32", "int64") and isinstance(raw, bytes):
+                    # Repeated numeric fields can also be packed into one wire value.
+                    pos = 0
+                    while pos < len(raw):
+                        item, pos = varint(raw, pos)
+                        value.append(decode(item, shape[0]))
+                else:
+                    value.append(decode(raw, shape[0]))
         elif shape in ("stringMap", "quantityMap"):
             value = {}
             for raw in raw_values:
@@ -126,17 +146,27 @@ MOUNT = {
     7: "recursiveReadOnly",
 }
 RESOURCES = {1: ("limits", "quantityMap"), 2: ("requests", "quantityMap")}
+SUPPLEMENTAL_GROUPS = ["int64"]
 CAPABILITY_NAMES = [str]
 CAPABILITIES = {1: ("add", CAPABILITY_NAMES), 2: ("drop", CAPABILITY_NAMES)}
 SECCOMP_PROFILE = {1: "type", 2: "localhostProfile"}
+SELINUX_OPTIONS = {1: "user", 2: "role", 3: "type", 4: "level"}
 SECURITY = {
     1: ("capabilities", CAPABILITIES),
+    2: ("privileged", bool),
+    3: ("seLinuxOptions", SELINUX_OPTIONS),
+    6: ("readOnlyRootFilesystem", bool),
+    12: ("appArmorProfile", SECCOMP_PROFILE),
     4: ("runAsUser", "int64"),
     7: ("allowPrivilegeEscalation", bool),
     8: ("runAsGroup", "int64"),
     11: ("seccompProfile", SECCOMP_PROFILE),
 }
 POD_SECURITY = {
+    1: ("seLinuxOptions", SELINUX_OPTIONS),
+    4: ("supplementalGroups", SUPPLEMENTAL_GROUPS),
+    5: ("fsGroup", "int64"),
+    11: ("appArmorProfile", SECCOMP_PROFILE),
     2: ("runAsUser", "int64"),
     6: ("runAsGroup", "int64"),
     10: ("seccompProfile", SECCOMP_PROFILE),
@@ -501,6 +531,9 @@ SPEC = {
     8: "serviceAccountName",
     10: "nodeName",
     11: ("hostNetwork", bool),
+    12: ("hostPID", bool),
+    13: ("hostIPC", bool),
+    27: ("shareProcessNamespace", bool),
     14: ("securityContext", POD_SECURITY),
     20: ("initContainers", [CONTAINER]),
     22: ("tolerations", [TOLERATION]),

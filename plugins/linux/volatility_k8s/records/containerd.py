@@ -5,12 +5,35 @@ import json
 import re
 
 FULL_ID = re.compile("[0-9a-f]{64}")
-UID = re.compile("[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
+UID = re.compile(
+    r"(?:[0-9a-f]{8}(?:[-_][0-9a-f]{4}){3}[-_][0-9a-f]{12}|[0-9a-f]{32})",
+    re.I | re.ASCII,
+)
+IMAGE_COMPONENT = r"[A-Za-z0-9]+(?:(?:[._]|__|-+)[A-Za-z0-9]+)*"
+IMAGE_REF = re.compile(
+    rf"(?:{IMAGE_COMPONENT}(?::[0-9]+)?/)?(?:{IMAGE_COMPONENT}/)*{IMAGE_COMPONENT}"
+    r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?"
+    r"(?:@[A-Za-z][A-Za-z0-9]*(?:[._+-][A-Za-z][A-Za-z0-9]*)*:[A-Fa-f0-9]{32,})?"
+)
 CRI_MARK = b'{"Version":"v1","Metadata":{'
 
 
 def valid(pattern, value):
     return isinstance(value, str) and bool(pattern.fullmatch(value))
+
+
+def normalized_uid(value):
+    if valid(UID, value):
+        return value.lower().replace("_", "-")
+
+
+def valid_image_ref(value):
+    return (
+        isinstance(value, str)
+        and len(value) <= 512
+        and bool(IMAGE_REF.fullmatch(value))
+        and not valid(UID, value.partition("/")[0])
+    )
 
 
 def identity(uid, cid, sid, ns, name, container, attempt):
@@ -20,7 +43,7 @@ def identity(uid, cid, sid, ns, name, container, attempt):
         and valid(FULL_ID, sid)
         and all(isinstance(v, str) and v for v in (ns, name))
     ):
-        return uid, cid, sid, ns, name, container, attempt
+        return normalized_uid(uid), cid, sid, ns, name, container, attempt
 
 
 def cri(obj):
@@ -41,7 +64,7 @@ def cri(obj):
             attrs.get("name"),
             attrs.get("attempt"),
         )
-    if attrs.get("uid") == uid:
+    if normalized_uid(attrs.get("uid")) == normalized_uid(uid):
         return identity(
             uid,
             meta.get("ID"),
@@ -51,6 +74,22 @@ def cri(obj):
             None,
             attrs.get("attempt"),
         )
+
+
+def cri_image(obj):
+    if obj.get("Version") != "v1":
+        return
+    meta = obj.get("Metadata")
+    if not isinstance(meta, dict):
+        return
+    config = meta.get("Config")
+    image = config.get("image") if isinstance(config, dict) else None
+    if isinstance(image, dict):
+        for field in ("user_specified_image", "image"):
+            if valid_image_ref(image.get(field)):
+                return image[field], "Config.image." + field
+    if valid_image_ref(meta.get("ImageRef")):
+        return meta["ImageRef"], "Metadata.ImageRef"
 
 
 def oci(obj, cid):
@@ -109,7 +148,7 @@ def oci_image(attrs, crio):
     # CRI-O pkg/annotations/internal.go; containerd internal/cri/annotations.
     key = "io.kubernetes.cri-o.ImageName" if crio else "io.kubernetes.cri.image-name"
     value = attrs.get(key)
-    if isinstance(value, str) and value.strip():
+    if valid_image_ref(value):
         return value, key
 
 
@@ -147,8 +186,23 @@ def declared_security(spec):
     for name in ("effective", "permitted", "bounding", "inheritable", "ambient"):
         caps = sets.get(name)
         if isinstance(caps, list) and all(isinstance(cap, str) and cap for cap in caps):
-            result["oci_capabilities_" + name] = json.dumps(sorted(caps))
-    seccomp = object_field(object_field(spec, "linux"), "seccomp")
+            result["oci_capabilities_" + name] = json.dumps(sorted(set(caps)))
+    root = object_field(spec, "root")
+    if type(root.get("readonly")) is bool:
+        result["oci_read_only_root_filesystem"] = root["readonly"]
+    gids = user.get("additionalGids")
+    if isinstance(gids, list) and all(
+        type(g) is int and 0 <= g < 1 << 32 for g in gids
+    ):
+        result["oci_additional_gids"] = json.dumps(sorted(set(gids)))
+    linux = object_field(spec, "linux")
+    for key, value in (
+        ("oci_apparmor_profile", process.get("apparmorProfile")),
+        ("oci_selinux_mount_label", linux.get("mountLabel")),
+    ):
+        if isinstance(value, str) and value:
+            result[key] = value
+    seccomp = object_field(linux, "seccomp")
     action = seccomp.get("defaultAction")
     if isinstance(action, str) and action:
         result["oci_seccomp_default_action"] = action

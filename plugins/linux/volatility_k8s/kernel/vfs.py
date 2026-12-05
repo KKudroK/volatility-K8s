@@ -6,9 +6,11 @@ from itertools import chain
 from dataclasses import dataclass, field
 from typing import NamedTuple, Optional
 
-from volatility3.framework import exceptions, objects
+from volatility3.framework import objects
+from volatility3.framework.objects import utility
 from volatility3.framework.symbols import linux
 from volatility3.plugins.linux.volatility_k8s import kernel
+from volatility3.plugins.linux.volatility_k8s.kernel import dentry_name
 
 
 @dataclass
@@ -37,12 +39,22 @@ class _FDArray:
     unreadable: list = field(default_factory=list)
     scanned: int = 0
 
-    def entries_for(self, count):
+    def entries_for(self, count, bitmap_layer=None, bitmap=0):
         # An inconsistent header can expose a longer range of the same array.
         # Extend only its unread tail and preserve the range of each holder.
         if self.scanned < count:
             self.slots.count = count
-            for number in range(self.scanned, count):
+            numbers = range(self.scanned, count)
+            if bitmap:
+                size = (count + 7) // 8
+                try:
+                    if bitmap + size - 1 <= bitmap_layer.address_mask:
+                        bits = bitmap_layer.read(bitmap, size)
+                        if len(bits) == size:
+                            numbers = bitmap_slots(bits, self.scanned, count)
+                except kernel.READ_ERRORS:
+                    pass
+            for number in numbers:
                 try:
                     ptr = self.slots[number]
                     if ptr:
@@ -69,6 +81,17 @@ class _FDArray:
             raise ValueError("; ".join(missing))
 
 
+def bitmap_slots(bits, start, stop):
+    for index in range(start // 8, len(bits)):
+        word = bits[index]
+        while word:
+            bit = word & -word
+            number = index * 8 + bit.bit_length() - 1
+            if start <= number < stop:
+                yield number
+            word ^= bit
+
+
 def files_for_task(context, table, task, fd_cache):
     files = task.files
     if not files:
@@ -81,45 +104,60 @@ def files_for_task(context, table, task, fd_cache):
     if not fd_table:
         raise ValueError("null fdtable address")
     count = int(fd_table.max_fds)
-    if not 0 < count <= 500000:
+    if count <= 0:
         raise ValueError("invalid files_struct maximum FD count")
     fd = fd_table.fd
     address = int(fd)
-    if not address:
+    if address <= 0:
         raise ValueError("null FD array address")
     layer, slot_type = fd.vol.native_layer_name, fd.vol.subtype
     if address + count * slot_type.size - 1 > context.layers[layer].address_mask:
         raise ValueError("FD array exceeds layer address space")
-    key = (layer, address)
+    maximum = count
+    count = min(count, 500000)
+    bitmap = 0
+    try:
+        if count > 256 and fd_table.has_member("open_fds"):
+            candidate = int(fd_table.open_fds)
+            if candidate > 0 and candidate % slot_type.size == 0:
+                bitmap = candidate & context.layers[layer].address_mask
+    except kernel.READ_ERRORS:
+        pass
+    key = (layer, address, bitmap)
     if key not in fd_cache:
         fd_cache[key] = _FDArray(
             context.object(
                 table + "!array", layer, address, count=count, subtype=slot_type
             )
         )
-    yield from fd_cache[key].entries_for(count)
+    warning = f"FD scan capped at {count} of {maximum} slots" if count < maximum else ""
+    try:
+        yield from fd_cache[key].entries_for(count, context.layers[layer], bitmap)
+    except ValueError as exc:
+        if warning:
+            raise ValueError(f"{exc}; {warning}") from exc
+        raise
+    if warning:
+        raise ValueError(warning)
 
 
 def file_path(task, file_ptr):
     # Adapted from Volatility 3 v2.28.2 framework/symbols/linux/__init__.py,
     # LinuxUtilities.path_for_file(files_only=True) and do_get_path(). A
     # damaged parent chain can revisit the same dentry on the same mount.
-    try:
-        dentry = file_ptr.get_dentry()
-        dentry.is_root()
-    except exceptions.InvalidAddressException:
-        return ""
-    if not dentry:
-        return ""
+    original = dentry = file_ptr.get_dentry()
     root = task.fs.get_root_dentry()
     root_mnt = task.fs.get_root_mnt()
-    if not (root and root.is_readable() and root_mnt and root_mnt.is_readable()):
-        return ""
     mnt = file_ptr.get_vfsmnt()
+    if not (
+        dentry and root and root.is_readable() and root_mnt and root_mnt.is_readable()
+    ):
+        raise ValueError("File path did not reach task root")
     if isinstance(mnt, objects.Pointer) and not (mnt and mnt.is_readable()):
-        return ""
+        raise ValueError("File path did not reach task root")
 
     inode = dentry.d_inode
+    detached_root = False
     parts, seen = [], set()
     smeared = False
     while (
@@ -133,19 +171,30 @@ def file_path(task, file_ptr):
             raise ValueError(
                 f"Cycle in file path at mount {mount_address:#x}, dentry {int(dentry):#x}"
             )
+        if len(seen) >= 4096:
+            raise ValueError("File path exceeded depth limit")
         seen.add(pair)
         mount_root = mnt.get_mnt_root()
         if dentry == mount_root or dentry.is_root():
-            if dentry != mount_root or not mnt.has_parent():
+            if dentry != mount_root:
+                break
+            if not mnt.has_parent():
+                detached_root = original == mount_root
                 break
             dentry = mnt.get_dentry_parent()
             mnt = mnt.get_vfsmnt_parent()
             continue
-        name = dentry.d_name.name_as_str()
+        try:
+            name = dentry_name(dentry)
+        except kernel.READ_ERRORS:
+            name = ""
         smeared |= not name
         parts.append(name.strip("/"))
         dentry = dentry.d_parent
 
+    reached_root = bool(dentry and dentry == root and mnt.is_equal(root_mnt))
+    if not reached_root:
+        return pseudo_path(original, inode, detached_root)
     path = "/" + "/".join(reversed(parts))
     if smeared:
         return f"{linux.LinuxUtilities.smear} {path}"
@@ -154,12 +203,52 @@ def file_path(task, file_ptr):
     return path
 
 
+def pseudo_path(dentry, inode, detached_root):
+    try:
+        name = dentry_name(dentry)
+    except kernel.READ_ERRORS:
+        name = ""
+    try:
+        fs_type = utility.pointer_to_string(dentry.d_sb.s_type.name, 64)
+    except kernel.READ_ERRORS:
+        fs_type = ""
+    try:
+        valid = inode and inode.is_readable() and inode.is_valid()
+        ino = int(inode.i_ino) if valid else 0
+        deleted = valid and inode.i_nlink == 0
+    except kernel.READ_ERRORS:
+        ino, deleted = 0, False
+    prefixes = {
+        "pipefs": "pipe",
+        "sockfs": "socket",
+        "anon_inodefs": "anon_inode",
+        "nsfs": "ns",
+        "bdev": "bdev",
+        "mqueue": "mqueue",
+        "hugetlbfs": "hugetlb",
+        "eventpollfs": "eventpoll",
+    }
+    if name.startswith("memfd:") or (
+        name.startswith(("pipe:", "socket:", "anon_inode:")) and not name.endswith(":")
+    ):
+        path = name
+    elif fs_type == "anon_inodefs" and name.startswith("[") and name.endswith("]"):
+        path = "anon_inode:" + name
+    elif fs_type in prefixes and ino > 0:
+        path = f"{prefixes[fs_type]}:[{ino}]"
+    elif (fs_type in prefixes or detached_root) and name and "/" not in name:
+        path = f"detached:{name}"
+    else:
+        raise ValueError("File path did not reach task root")
+    return f"{path} {linux.LinuxUtilities.deleted}" if deleted else path
+
+
 def descriptors(context, table, task, fd_cache):
     for number, file_ptr in files_for_task(context, table, task, fd_cache):
         path_error = ""
         try:
             path = file_path(task, file_ptr)
-        except kernel.READ_ERRORS as exc:
+        except (*kernel.READ_ERRORS, RecursionError) as exc:
             path, path_error = "", kernel.failure_reason(exc)
         inode = None
         try:
@@ -545,6 +634,8 @@ def xarray_folio_parts(inode, head, first, stop, issues):
     if first == 0 and stop > 0:
         yield 0, head
     if not head.has_member("compound_head"):
+        if stop > max(1, first):
+            issues.add(f"missing compound_head for folio tails at {head.vol.offset:#x}")
         return
     layer = inode._context.layers[inode.vol.layer_name]
     for delta in range(max(1, first), stop):
@@ -559,6 +650,10 @@ def xarray_folio_parts(inode, head, first, stop, issues):
                 == (head.vol.offset & layer.address_mask) + 1
             ):
                 yield delta, tail
+            else:
+                issues.add(
+                    f"folio tail {delta} does not refer to head at {head.vol.offset:#x}"
+                )
         except kernel.READ_ERRORS as exc:
             issues.add(kernel.failure_reason(exc))
 
@@ -580,6 +675,9 @@ def read_inode(inode):
                 offset = index * page_size
                 data = page.get_content()
                 if not data:
+                    issues.add(
+                        f"cached page content unavailable at file offset {offset}"
+                    )
                     continue
                 data = data[: min(page_size, size - offset)]
                 valid = page_flag(head, "PG_uptodate")

@@ -12,10 +12,12 @@ KINDS = ("net", "pid", "mnt", "ipc", "uts", "user")
 
 def relation(left, right):
     """Compare all observed processes on both sides, retaining unreadable IDs."""
-    common = (left & right) - {None}
-    if common and len((left | right) - {None}) > 1:
+    if None in left or None in right:
+        return "UNREADABLE"
+    common = left & right
+    if common and len(left | right) > 1:
         return "MIXED"
-    if not left or not right or None in left or None in right:
+    if not left or not right:
         return "UNKNOWN"
     return "SHARED" if common else "ISOLATED"
 
@@ -108,6 +110,23 @@ def peer_lines(uid, pods, by_pod, holders):
         )
 
 
+def declared_flags(objects):
+    for key in ("hostNetwork", "hostPID", "hostIPC", "shareProcessNamespace"):
+        observations = []
+        for obj in objects:
+            if obj.get("_historical"):
+                continue
+            spec = obj.get("spec") or obj.get("_inspection_spec") or {}
+            value = spec.get(
+                key, obj.get("_host_network") if key == "hostNetwork" else None
+            )
+            if type(value) is bool:
+                observations.append((obj, value))
+        values = {v for _, v in workloads.latest_matches(observations)}
+        if len(values) == 1:
+            yield f"  {key} : {str(values.pop()).lower()}"
+
+
 def reports(kernel, index, metadata, pod):
     # Build the host and peer references before applying the display filter.
     pods = {
@@ -177,6 +196,9 @@ def reports(kernel, index, metadata, pod):
                 ),
             )
         )
+        flags = list(declared_flags(metadata.pod_objects(uid)))
+        if flags:
+            lines.extend(("", "[DECLARED POD ISOLATION]", *flags))
         lines.extend(("", "[NAMESPACE RELATION]"))
         lines.extend(relation_lines(groups, by_pod[uid], names, host))
 

@@ -15,7 +15,13 @@ GROUPS = (
     ("initContainers", "initContainerStatuses"),
     ("ephemeralContainers", "ephemeralContainerStatuses"),
 )
-INHERITED = ("runAsUser", "runAsGroup", "seccompProfile")
+INHERITED = (
+    "runAsUser",
+    "runAsGroup",
+    "seccompProfile",
+    "seLinuxOptions",
+    "appArmorProfile",
+)
 KUBERNETES_FIELDS = {
     "runAsUser": "kubernetes_run_as_user",
     "runAsGroup": "kubernetes_run_as_group",
@@ -23,6 +29,12 @@ KUBERNETES_FIELDS = {
     "capabilitiesAdd": "kubernetes_capabilities_add",
     "capabilitiesDrop": "kubernetes_capabilities_drop",
     "seccompProfile": "kubernetes_seccomp_profile",
+    "privileged": "kubernetes_privileged",
+    "readOnlyRootFilesystem": "kubernetes_read_only_root_filesystem",
+    "fsGroup": "kubernetes_fs_group",
+    "supplementalGroups": "kubernetes_supplemental_groups",
+    "seLinuxOptions": "kubernetes_selinux_options",
+    "appArmorProfile": "kubernetes_apparmor_profile",
 }
 CAPS = (
     ("Effective", "cap_effective", "CapEff"),
@@ -56,6 +68,8 @@ def agreed_fields(values):
     for source in values:
         for key, value in source.items():
             if value is not None:
+                if key in ("capabilitiesAdd", "capabilitiesDrop", "supplementalGroups"):
+                    value = sorted(set(value))
                 candidates[key].add(json.dumps(value, sort_keys=True))
     return {
         key: json.loads(next(iter(items)))
@@ -73,12 +87,18 @@ def security_context(spec, container, *, reflected=False):
         for key in INHERITED
         if key not in unreadable
     }
-    profile = result.get("seccompProfile")
-    if profile is not None and (
-        not isinstance(profile, dict) or not profile.get("type")
-    ):
-        del result["seccompProfile"]
-    result["allowPrivilegeEscalation"] = override.get("allowPrivilegeEscalation")
+    for key in ("seccompProfile", "appArmorProfile"):
+        profile = result.get(key)
+        if profile is not None and (
+            not isinstance(profile, dict) or not profile.get("type")
+        ):
+            del result[key]
+    if not result.get("seLinuxOptions"):
+        result.pop("seLinuxOptions", None)
+    for key in ("allowPrivilegeEscalation", "privileged", "readOnlyRootFilesystem"):
+        result[key] = override.get(key)
+    for key in ("fsGroup", "supplementalGroups"):
+        result[key] = pod.get(key)
     capabilities = override.get("capabilities") or {}
     result.update(
         capabilitiesAdd=capabilities.get("add"),
@@ -217,7 +237,7 @@ def pod_declarations(metadata, uid, container_ids, *, sandbox_ids=()):
             if revision < other_revision:
                 retired.add(cid)
             continue
-        specs = []
+        field_observations = defaultdict(list)
         for obj, state in matches[cid]:
             if state[:3] != (group, name, mode):
                 continue
@@ -226,11 +246,18 @@ def pod_declarations(metadata, uid, container_ids, *, sandbox_ids=()):
             containers = [c for c in spec.get(group, ()) if c.get("name") == name]
             if len(containers) == 1:
                 values = security_context(spec, containers[0], reflected=reflected)
-                specs.append((obj, values))
-        declarations[cid] = (
-            name,
-            agreed_fields(values for _, values in workloads.latest_matches(specs)),
-        )
+                for key in KUBERNETES_FIELDS:
+                    value = values.get(key)
+                    # A reflected projection may miss a field that a complete
+                    # PodSpec for this exact running attempt still records.
+                    if value is not None or not reflected:
+                        field_observations[key].append((obj, value))
+        agreed = {}
+        for key, observations in field_observations.items():
+            latest_values = workloads.latest_matches(observations)
+            if all(value is not None for _, value in latest_values):
+                agreed.update(agreed_fields({key: value} for _, value in latest_values))
+        declarations[cid] = name, agreed
     return declarations, retired
 
 
@@ -366,6 +393,32 @@ def comparisons(declared, oci, observed):
     )
 
 
+def declared_details(declared, oci, observed):
+    for label, field, runtime in (
+        ("Privileged", "privileged", None),
+        (
+            "Read-only root filesystem",
+            "readOnlyRootFilesystem",
+            "oci_read_only_root_filesystem",
+        ),
+        ("Filesystem group (fsGroup)", "fsGroup", None),
+        ("Supplemental groups", "supplementalGroups", "oci_additional_gids"),
+        ("AppArmor profile", "appArmorProfile", "oci_apparmor_profile"),
+        ("SELinux options", "seLinuxOptions", None),
+        ("SELinux mount label", None, "oci_selinux_mount_label"),
+    ):
+        parts = []
+        if declared.get(field) is not None:
+            parts.append("PodSpec " + printable(declared[field]))
+        if oci.get(runtime) is not None:
+            parts.append("OCI " + printable(oci[runtime]))
+        if parts:
+            yield f"  {label:{LABEL_WIDTH}} : " + ", ".join(parts)
+    count = observed.get("seccomp_filter_count")
+    if type(count) is int and count >= 0:
+        yield f"  {'Seccomp Filter Count':{LABEL_WIDTH}} : {count}"
+
+
 def reports(modules, index, metadata, selector):
     for uid, name, namespace, entries in snapshots(modules, index, metadata, selector):
         groups, details = defaultdict(lambda: defaultdict(list)), []
@@ -393,6 +446,7 @@ def reports(modules, index, metadata, selector):
                 details.append(
                     f"  {field:{LABEL_WIDTH}} : {kernel_text(observed, keys)}"
                 )
+            details.extend(declared_details(declared, oci, observed))
             for field, kube, start, effective in comparisons(declared, oci, observed):
                 group = (container, field, None if cid else record.task.vol.offset)
                 groups[group][kube, start, effective].append(pid)

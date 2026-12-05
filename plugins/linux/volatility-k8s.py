@@ -1,6 +1,7 @@
 """Public entry point for Kubernetes workload evidence."""
 
 import logging
+import re
 
 from volatility3.framework import exceptions, interfaces, renderers
 from volatility3.framework.configuration import requirements
@@ -145,7 +146,7 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
             ),
         ]
 
-    def _rows(self, items=ALL_ITEMS):
+    def _rows(self, items=ALL_ITEMS, pod=None):
         kernel = self.context.modules[self.config["kernel"]]
         tasks = pslist.PsList.list_tasks(self.context, self.config["kernel"])
         index = workload_index.build(self.context, tasks)
@@ -191,25 +192,19 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
             inputs=inputs,
         )
         if single == "process_security_context":
-            yield from security.reports(
-                security_modules, index, metadata, self.config.get("pod")
-            )
+            yield from security.reports(security_modules, index, metadata, pod)
             return
         if single == "namespace_isolation":
-            yield from isolation.reports(
-                kernel, index, metadata, self.config.get("pod")
-            )
+            yield from isolation.reports(kernel, index, metadata, pod)
             return
         if single == "process_lineage":
-            yield from process_tree.reports(
-                self.context, index, metadata, self.config.get("pod")
-            )
+            yield from process_tree.reports(self.context, index, metadata, pod)
             return
         if items == {"pod_details"}:
-            yield from inspection.reports(metadata, index, self.config.get("pod"))
+            yield from inspection.reports(metadata, index, pod)
             return
         if items == {"workload_attribution"}:
-            yield from metadata.pod_process_rows(index, self.config.get("pod"))
+            yield from metadata.pod_process_rows(index, pod)
             return
         if "workload_attribution" in items:
             yield from metadata.pod_rows(index, inputs.pod_list)
@@ -218,17 +213,13 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
                 index, None if full else items, include_security=False
             )
         if security_modules:
-            yield from security.rows(
-                security_modules, index, metadata, self.config.get("pod")
-            )
+            yield from security.rows(security_modules, index, metadata, pod)
         if single == network.TOPOLOGY:
-            yield from topology.reports(
-                self.context, kernel, index, metadata, self.config.get("pod")
-            )
+            yield from topology.reports(self.context, kernel, index, metadata, pod)
             return
         if single == network.SOCKETS:
             yield from communication.reports(
-                self.context, kernel, index, files, metadata, self.config.get("pod")
+                self.context, kernel, index, files, metadata, pod
             )
             return
         if single == "dns_service_discovery":
@@ -239,7 +230,7 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
                 files,
                 catalog,
                 metadata,
-                self.config.get("pod"),
+                pod,
             )
             return
         if single == "service_traffic_path":
@@ -250,7 +241,7 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
                 files,
                 catalog,
                 metadata,
-                self.config.get("pod"),
+                pod,
             )
             return
         if items & network.ITEMS:
@@ -261,13 +252,14 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
                 files,
                 metadata,
                 items,
-                dns_components=dns_report.component_rows,
+                dns_reporter=dns_report.full_rows,
+                catalog=catalog,
             )
         if single == "storage_access":
             observed = storage.Observations(
                 index, catalog, metadata, files, access_report=True
             )
-            yield from access.reports(metadata, index, observed, self.config.get("pod"))
+            yield from access.reports(metadata, index, observed, pod)
             return
         if items & STORAGE_ITEMS:
             storage_files = (
@@ -281,20 +273,18 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
                     catalog,
                     metadata,
                     observed,
-                    self.config.get("pod"),
+                    pod,
                     self.open,
                 )
                 return
             if single == "volume_mapping":
-                yield from volumes.reports(
-                    metadata, index, observed, self.config.get("pod")
-                )
+                yield from volumes.reports(metadata, index, observed, pod)
                 return
             if items & {"volume_mapping", "storage_access"}:
                 yield from observed.rows(index, catalog, items)
             if "file_recovery" in items:
                 yield from recovery.rows(
-                    kernel, index, catalog, observed, self.config.get("pod"), self.open
+                    kernel, index, catalog, observed, pod, self.open
                 )
 
     def run(self) -> renderers.TreeGrid:
@@ -303,12 +293,21 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
             message = "Select only one feature option, or omit feature options for the full report."
             logging.getLogger(__name__).error(message)
             raise exceptions.PluginRequirementException(message)
-        pod = self.config.get("pod")
+        raw_pod = self.config.get("pod")
+        pod = raw_pod.strip() if raw_pod is not None else None
+        if pod == "":
+            logging.getLogger(__name__).warning("Pod selector must not be empty.")
+        elif pod and re.fullmatch(
+            r"[0-9a-fA-F]{8}(?:[-_][0-9a-fA-F]{4}){3}[-_][0-9a-fA-F]{12}|[0-9a-fA-F]{32}",
+            pod,
+        ):
+            pod = pod.replace("_", "-").lower()
+        rows = () if pod == "" else self._rows(items or ALL_ITEMS, pod)
         if items == {"workload_attribution"}:
-            return output.pod_grid(self._rows(items))
+            return output.pod_grid(rows)
         if len(items) == 1 and (column := REPORT_TITLES.get(next(iter(items)))):
             return renderers.TreeGrid(
                 [(column, str)],
-                ((0, (report,)) for report in self._rows(items)),
+                ((0, (report,)) for report in rows),
             )
-        return output.tree_grid(self._rows(items or ALL_ITEMS), pod)
+        return output.tree_grid(rows, pod)

@@ -31,8 +31,10 @@ def kernfs_path(context, group):
         node = group.kn
         while node:
             addr = int(node)
-            if addr in seen or len(seen) >= 256:
-                raise ValueError(f"cycle or excessive depth at kernfs {addr:#x}")
+            if addr in seen:
+                raise ValueError("cycle in cgroup parent chain")
+            if len(seen) >= 256:
+                raise ValueError("cgroup parent chain exceeded depth limit")
             seen.add(addr)
             name = node_name(context, node.name) if node.name else ""
             if name and name != "/":

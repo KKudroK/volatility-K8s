@@ -93,11 +93,11 @@ def resolver(raw):
             if ip := address(values[0]):
                 result["nameservers"].append(ip)
         elif directive in ("search", "domain"):
-            result["searches"] = (
-                [item for item in values[:1] if domain(item)]
-                if directive == "domain"
-                else [item for item in values if domain(item)]
-            )
+            result["searches"] = [
+                item
+                for item in (values[:1] if directive == "domain" else values)
+                if item == "." or domain(item)
+            ]
         elif directive == "options":
             result["options"].extend(values)
     return result if any(result.values()) else None

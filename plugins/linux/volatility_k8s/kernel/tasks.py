@@ -19,10 +19,13 @@ def read_argv(layer, start, end):
     while offset < limit:
         size = min(limit - offset, layer.page_size - offset % layer.page_size)
         try:
-            data.extend(layer.read(offset, size))
+            chunk = layer.read(offset, size)
+            if not chunk or len(chunk) > size:
+                raise ValueError("invalid argv read length")
+            data.extend(chunk)
         except kernel.READ_ERRORS:
             return bytes(data), f"argv page unreadable at process VA {offset:#x}"
-        offset += size
+        offset += len(chunk)
     return bytes(data), "argv exceeds 2 MiB read limit" if limit < end else None
 
 

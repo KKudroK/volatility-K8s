@@ -69,14 +69,15 @@ def pod_event(obj):
         or ref.get("kind") != "Pod"
         or ref.get("apiVersion") not in (None, "", "v1")
         or ref["namespace"] != meta["namespace"]
-        or ref["uid"] == meta["uid"]
+        or containerd.normalized_uid(ref["uid"])
+        == containerd.normalized_uid(meta["uid"])
     ):
         return
     out = {
         "kind": "Event",
         "apiVersion": obj["apiVersion"],
-        "metadata": meta,
-        "involvedObject": ref,
+        "metadata": {**meta, "uid": containerd.normalized_uid(meta["uid"])},
+        "involvedObject": {**ref, "uid": containerd.normalized_uid(ref["uid"])},
     }
     for name, modern_key in (
         ("reason", "reason"),

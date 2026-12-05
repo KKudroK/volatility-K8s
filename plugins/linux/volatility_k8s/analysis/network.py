@@ -365,26 +365,28 @@ def namespace_addresses(topology):
     assigned = defaultdict(set)
     if {"net_namespace_list", "kernel topology"} & topology.issues.keys():
         return assigned
-    incomplete = set()
+    uncertain = set()
     for ns, info in topology.namespaces.items():
-        if info.get("issues"):
-            return defaultdict(set)
-        for device in info["interfaces"]:
-            errors = device.get("issues", {})
-            if "nd_net" in errors:
-                return defaultdict(set)
-            if "ip_ptr" in errors:
-                incomplete.add(4)
-            if "ip6_ptr" in errors:
-                incomplete.add(6)
-            for address in device.get("addresses", []):
+        devices = info["interfaces"]
+        errors = {field for dev in devices for field in dev.get("issues", {})}
+        uncertain_ns = bool(info.get("issues")) or "nd_net" in errors
+        for device in devices:
+            for raw in device.get("addresses", ()):
                 try:
-                    assigned[canonical_address(address)].add(ns)
+                    ip = canonical_address(raw)
                 except ValueError:
                     continue
-    for address in list(assigned):
-        if address.version in incomplete:
-            del assigned[address]
+                if (
+                    uncertain_ns
+                    or ("ip_ptr" if ip.version == 4 else "ip6_ptr") in errors
+                ):
+                    uncertain.add(ip)
+                else:
+                    assigned[ip].add(ns)
+    # A second, partially read copy cannot establish unique ownership in the
+    # healthy namespace. Suppress that address only.
+    for ip in uncertain:
+        assigned.pop(ip, None)
     return assigned
 
 
@@ -490,7 +492,7 @@ def enrich_sockets(index, topology, metadata, inventory, assigned, service_ports
     for uid, ns in pod_netns(index, topology):
         owners[ns].add(uid)
     if service_ports is None:
-        service_ports = services.port_index(metadata)
+        service_ports, _ = frontends(metadata, topology, assigned)
     # Resolve each decoded socket once. FD rows reuse these facts while
     # carrying the specific owning task and descriptor.
     for socket in decoded.values():
@@ -553,7 +555,7 @@ def enrich_sockets(index, topology, metadata, inventory, assigned, service_ports
             if len(matching) == 1:
                 socket["remote_service"] = {
                     **matching[0],
-                    "basis": "Service ClusterIP and port",
+                    "basis": "unique Service frontend address, protocol and port",
                 }
 
 
@@ -613,6 +615,32 @@ def valid_ip(value):
         return ip
 
 
+def host_interface(device):
+    name = device.get("name")
+    return (
+        bool(name)
+        and name != "lo"
+        and not name.startswith(
+            (
+                "cni",
+                "flannel",
+                "cali",
+                "cilium",
+                "docker",
+                "veth",
+                "kube-ipvs",
+                "virbr",
+                "br-",
+                "dummy",
+                "tunl",
+                "vxlan",
+            )
+        )
+        and device.get("kind")
+        not in {"veth", "bridge", "dummy", "vxlan", "ipip", "geneve", "tun"}
+    )
+
+
 def frontends(metadata, net, assigned):
     """Index declared frontend addresses with independently observed node IPs."""
     index = services.port_index(metadata)
@@ -623,16 +651,19 @@ def frontends(metadata, net, assigned):
     }
     host_ips = {
         ip
-        for ip, namespaces in assigned.items()
-        if net.host_netns is not None
-        and namespaces == {net.host_netns}
-        and not (
-            ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast
-        )
+        for dev in net.namespaces.get(net.host_netns, {}).get("interfaces", ())
+        if host_interface(dev)
+        for raw in dev.get("addresses", ())
+        if (ip := valid_ip(raw))
+        and not ip.is_loopback
+        and assigned.get(ip) == {net.host_netns}
     }
     for resource in metadata.services:
         value = services.identity(resource)
         spec = resource.get("spec", {})
+        families = set(spec.get("ipFamilies", ())) or {
+            f"IPv{ip.version}" for ip in services.addresses(resource)
+        }
         declared_ips = {
             v: "ExternalIP"
             for raw in spec.get("externalIPs", ())
@@ -656,7 +687,11 @@ def frontends(metadata, net, assigned):
             if spec.get("type") in NODEPORT_TYPES and services.valid_port(
                 port.get("nodePort")
             ):
-                addresses.extend((ip, port["nodePort"], "NodePort") for ip in host_ips)
+                addresses.extend(
+                    (ip, port["nodePort"], "NodePort")
+                    for ip in host_ips
+                    if f"IPv{ip.version}" in families
+                )
             for ip, candidate_port, exposure in addresses:
                 key = ip, candidate_port, proto
                 if value not in index[key]:
@@ -666,11 +701,12 @@ def frontends(metadata, net, assigned):
 
 
 def collect_service_connections(context, module, topology, ports):
-    rules, _ = dataplane.collect(context, module, topology.host_netns, ports)
+    rules, issues = dataplane.collect(context, module, topology.host_netns, ports)
     try:
         entries, limitation = conntrack.collect(context, module)
     except kernel.READ_ERRORS as exc:
-        return [], kernel.failure_reason(exc), rules
+        entries, limitation = [], kernel.failure_reason(exc)
+    limitation = "; ".join(dict.fromkeys(s for s in (limitation, *issues) if s)) or None
     destinations = {(r.frontend, r.destination) for r in rules if r.destination}
     for entry in entries:
         original = services.tuple_key(entry, "original")
@@ -689,7 +725,18 @@ def collect_service_connections(context, module, topology, ports):
     return entries, limitation, rules
 
 
-def rows(context, module, index, files, metadata, items=None, *, dns_components=None):
+def rows(
+    context,
+    module,
+    index,
+    files,
+    metadata,
+    items=None,
+    *,
+    dns_components=None,
+    dns_reporter=None,
+    catalog=None,
+):
     items = ITEMS if items is None else ITEMS.intersection(items)
     needs_addresses = SOCKETS in items or services.ITEM in items
     if TOPOLOGY in items or needs_addresses:
@@ -706,19 +753,15 @@ def rows(context, module, index, files, metadata, items=None, *, dns_components=
         yield from socket_rows(
             context, module, index, files, topology, metadata, inventory, assigned
         )
-    if dns.ITEM in items:
-        dns_servers = {
-            holder["task_address"]
-            for _, _, holder, socket in inventory.observations
-            if socket.get("local_port") == 53
-            and socket.get("protocol") in {"TCP", "UDP"}
-        }
+    if dns.ITEM in items and dns_reporter is not None:
+        yield from dns_reporter(context, index, metadata, inventory, catalog)
+    elif dns.ITEM in items:
         if dns_components:
             yield from dns_components(context, index, metadata, inventory)
-        yield from dns.rows(context, index, metadata, dns_servers)
+        yield from dns.rows(context, index, metadata, dns.listener_tasks(inventory))
     if services.ITEM in items:
-        ports, _ = frontends(metadata, topology, assigned)
-        tracked, limitation, _ = collect_service_connections(
+        ports, exposure = frontends(metadata, topology, assigned)
+        tracked, limitation, rules = collect_service_connections(
             context, module, topology, ports
         )
         yield from services.traffic_rows(
@@ -729,4 +772,9 @@ def rows(context, module, index, files, metadata, items=None, *, dns_components=
             limitation,
             assigned=assigned,
             exposure_index=ports,
+            exposure=exposure,
+            local_pods={
+                r.owner.uid for r in index.values() if r.owner.status == "workload"
+            },
+            rules=rules,
         )

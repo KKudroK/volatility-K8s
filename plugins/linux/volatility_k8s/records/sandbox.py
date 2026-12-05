@@ -79,7 +79,12 @@ def crio_oci(obj, cid, *, network=True):
         return None, None
     if attr.get(CRIO + "SandboxID") != cid or attr.get(CRIO + "ContainerID") != cid:
         return None, None
-    metadata = json.loads(attr[CRIO + "Metadata"])
+    try:
+        metadata = json.loads(attr.get(CRIO + "Metadata"))
+    except (TypeError, ValueError):
+        return None, None
+    if not isinstance(metadata, dict):
+        return None, None
     if (attr.get(CRIO + "KubeName"), attr.get(CRIO + "Namespace")) != (
         metadata.get("name"),
         metadata.get("namespace"),
@@ -100,17 +105,29 @@ def crio_oci(obj, cid, *, network=True):
         return identity, None
     fact = {"runtime": "CRI-O"}
     if attr.get(CRIO + "CNIResult"):
-        result = json.loads(attr[CRIO + "CNIResult"])
+        try:
+            result = json.loads(attr[CRIO + "CNIResult"])
+        except (ValueError, TypeError):
+            return identity, None
+        if not isinstance(result, dict) or any(
+            not isinstance(result.get(k, []), list) for k in ("interfaces", "ips")
+        ):
+            return identity, None
         namespace_paths = {
             ns["path"]
             for ns in (obj.get("linux") or {}).get("namespaces", ())
-            if isinstance(ns, dict) and ns.get("type") == "network" and ns.get("path")
+            if isinstance(ns, dict)
+            and ns.get("type") == "network"
+            and isinstance(ns.get("path"), str)
+            and ns["path"]
         }
         if not namespace_paths:
             namespace_paths = {
                 iface["sandbox"]
                 for iface in result.get("interfaces") or ()
-                if isinstance(iface, dict) and iface.get("sandbox")
+                if isinstance(iface, dict)
+                and isinstance(iface.get("sandbox"), str)
+                and iface["sandbox"]
             }
         if len(namespace_paths) == 1:
             fact["netns_path"] = namespace = next(iter(namespace_paths))
@@ -171,7 +188,7 @@ def cri_status(obj, runtime):
             "SANDBOX_READY": "READY",
             "SANDBOX_NOTREADY": "NOT READY",
         }.get(state)
-    return meta["uid"], sid, fact
+    return fact["identity"][0], sid, fact
 
 
 def cni_ips(result, interface=None, netns=None):
@@ -179,6 +196,10 @@ def cni_ips(result, interface=None, netns=None):
     ips = []
     for entry in result.get("ips") or ():
         if not isinstance(entry, dict):
+            continue
+        if "interface" not in entry and interface is not None:
+            # The cache filename and payload establish the attachment; no interface index was recorded.
+            ips.append(entry.get("address"))
             continue
         index = entry.get("interface")
         if type(index) is not int or not 0 <= index < len(interfaces):

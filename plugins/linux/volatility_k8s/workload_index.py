@@ -8,8 +8,9 @@ from volatility3.framework import renderers
 from volatility3.plugins.linux.volatility_k8s import output
 from volatility3.plugins.linux.volatility_k8s import kernel
 from volatility3.plugins.linux.volatility_k8s.kernel import cgroups, kubelet
+from volatility3.plugins.linux.volatility_k8s.records import containerd
 
-UID = r"[0-9a-f]{8}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{12}"
+UID = containerd.UID.pattern
 POD_FS = re.compile(rf"pod({UID})", re.I)
 POD_SLICE = re.compile(
     rf"(?P<root>(?:.+-)?kubepods)(?P<qos>-(?:burstable|besteffort))?-pod(?P<uid>{UID})\.slice",

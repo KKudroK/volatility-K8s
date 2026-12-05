@@ -7,6 +7,7 @@ from functools import lru_cache
 from volatility3.framework.symbols import linux
 from volatility3.plugins.linux import mountinfo
 from volatility3.plugins.linux.volatility_k8s import kernel
+from volatility3.plugins.linux.volatility_k8s.kernel import dentry_name
 from volatility3.plugins.linux.volatility_k8s.kernel import vfs as cached_vfs
 
 
@@ -32,32 +33,30 @@ class Geometry:
 
     def visible(self, vfs, dentry):
         """Resolve only paths reachable through this exact set of stacked mounts."""
-        if self.incomplete:
-            return None
-        parts, seen, crossed = [], set(), None
-        while (vfs, dentry) not in seen:
-            seen.add((vfs, dentry))
-            if self.children.get((vfs, dentry), []) != (
-                [] if crossed is None else [crossed]
-            ):
-                return None
-            if (vfs, dentry) == self.scope[1:]:
-                return "/" + "/".join(reversed(parts))
-            mount = self.mounts.get(vfs)
-            if not mount:
-                return None
-            if dentry == mount.root_dentry:
-                vfs, dentry, crossed = mount.parent, mount.mountpoint, vfs
-                continue
-            try:
+        try:
+            parts, seen, crossed = [], set(), None
+            while (vfs, dentry) not in seen and len(seen) < 4096:
+                seen.add((vfs, dentry))
+                if self.children.get((vfs, dentry), []) != (
+                    [] if crossed is None else [crossed]
+                ):
+                    return None
+                mount = self.mounts.get(vfs)
+                if not mount:
+                    return None
+                if (vfs, dentry) == self.scope[1:]:
+                    return "/" + "/".join(reversed(parts))
+                if dentry == mount.root_dentry:
+                    vfs, dentry, crossed = mount.parent, mount.mountpoint, vfs
+                    continue
                 parent, name = self.parent_data(dentry)
-            except kernel.READ_ERRORS:
-                return None
-            if parent == dentry or not component(name):
-                return None
-            parts.append(name)
-            dentry, crossed = parent, None
-        return None
+                if parent == dentry or not component(name):
+                    return None
+                parts.append(name)
+                dentry, crossed = parent, None
+            return None
+        except (*kernel.READ_ERRORS, KeyError, RecursionError):
+            return None
 
 
 def component(name):
@@ -67,7 +66,7 @@ def component(name):
 
 
 class Catalog:
-    def __init__(self, context, module, index):
+    def __init__(self, context, module, index, *, task_addresses=()):
         self.module = module
         self.mask = context.layers[module.layer_name].address_mask
         self.by_task, self.errors, found = {}, {}, {}
@@ -76,11 +75,15 @@ class Catalog:
         @lru_cache(maxsize=65536)
         def parent_data(address):
             dentry = module.object("dentry", offset=address, absolute=True)
-            name = dentry.d_name.name_as_str() if dentry.d_hash.pprev else None
+            name = dentry_name(dentry) if dentry.d_hash.pprev else None
             return int(dentry.d_parent) & self.mask, name
 
         for address, record in index.items():
-            if record.pid != 1 and record.owner.status != "workload":
+            if (
+                record.pid != 1
+                and record.owner.status != "workload"
+                and address not in task_addresses
+            ):
                 continue
             try:
                 task = record.task
@@ -169,12 +172,22 @@ class Catalog:
                     tree.incomplete = kernel.failure_reason(exc)
                     continue
                 try:
+                    check_mount_parents(m, self.mask)
                     mount.info = mountinfo.MountInfo.get_mountinfo(m, task)
-                except (*kernel.READ_ERRORS, RecursionError):
-                    pass
-            if ns.has_member("nr_mounts") and int(ns.nr_mounts) != len(seen):
+                except (*kernel.READ_ERRORS, KeyError, RecursionError) as exc:
+                    tree.incomplete = tree.incomplete or kernel.failure_reason(exc)
+            count = None
+            if ns.has_member("nr_mounts"):
+                count = int(ns.nr_mounts)
+            elif (
+                ns.has_member("list")
+                and ns.has_member("mounts")
+                and isinstance(ns.mounts, int)
+            ):
+                count = int(ns.mounts)
+            if count is not None and count != len(seen):
                 tree.incomplete = tree.incomplete or (
-                    f"Read {len(seen)} of {int(ns.nr_mounts)} namespace mounts"
+                    f"Read {len(seen)} of {count} namespace mounts"
                 )
         except (*kernel.READ_ERRORS, RecursionError) as exc:
             tree.incomplete = kernel.failure_reason(exc)
@@ -205,15 +218,87 @@ class Catalog:
 
     def file_at(self, task_address, path):
         tree = self.by_task.get(task_address)
-        if tree and not tree.incomplete and path.startswith("/"):
+        if tree and path.startswith("/"):
             try:
                 root = self.module.object("dentry", offset=tree.scope[2], absolute=True)
                 return file_at(tree, root, path, self.mask)
-            except kernel.READ_ERRORS:
+            except (*kernel.READ_ERRORS, KeyError, RecursionError):
                 return None
 
 
+def check_mount_parents(mount, mask):
+    """Bound the parent walks used by Volatility's mountinfo path helpers."""
+    seen = set()
+    while True:
+        address = mount.mnt.vol.offset & mask
+        if address in seen or len(seen) >= 256:
+            raise ValueError("cycle or excessive depth in mount parents")
+        seen.add(address)
+        for entry in (mount.get_mnt_root(), mount.mnt_mountpoint):
+            dentries = set()
+            while entry:
+                pos = int(entry) & mask
+                if pos in dentries or len(dentries) >= 256:
+                    raise ValueError("cycle or excessive depth in dentry parents")
+                dentries.add(pos)
+                parent = entry.d_parent
+                if int(parent) & mask == pos:
+                    if not entry.is_root():
+                        raise ValueError("inconsistent terminal dentry")
+                    break
+                if not 0 < int(entry.d_name.len) <= 255:
+                    raise ValueError("invalid mount path component length")
+                entry = parent
+            else:
+                raise ValueError("missing mount dentry parent")
+        parent = mount.mnt_parent
+        if not parent:
+            raise ValueError("missing mount parent")
+        if parent.mnt.vol.offset & mask == address:
+            if mount.has_parent():
+                raise ValueError("inconsistent terminal mount")
+            return
+        mount = parent
+
+
+def iter_subdirs(entry, mask, limit=65536):
+    """Walk both Linux dentry sibling layouts, validating each incoming link."""
+    if entry.has_member("d_children") and entry.has_member("d_sib"):
+        head, member = entry.d_children, "d_sib"
+        link, end = head.first, 0
+        hlist = True
+    else:
+        head = entry.d_subdirs
+        member = "d_child" if entry.has_member("d_child") else "d_u"
+        link, end = head.next, head.vol.offset & mask
+        hlist = False
+    subtype = entry.get_symbol_table_name() + "!dentry"
+    offset = entry._context.symbol_space.get_type(subtype).relative_child_offset(member)
+    previous = head.vol.offset & mask
+    seen = set()
+    while (address := int(link) & mask) != end:
+        if address <= offset or address in seen or len(seen) >= limit:
+            raise ValueError("invalid or excessive dentry sibling chain")
+        back = link.pprev if hlist else link.prev
+        if int(back) & mask != previous:
+            raise ValueError("dentry sibling backlink mismatch")
+        seen.add(address)
+        yield entry._context.object(
+            subtype, layer_name=head.vol.layer_name, offset=address - offset
+        )
+        previous, link = address, link.next
+    if not hlist and int(head.prev) & mask != previous:
+        raise ValueError("dentry sibling tail mismatch")
+
+
 def symlink_target(inode):
+    try:
+        return _symlink_target(inode)
+    except (*kernel.READ_ERRORS, KeyError, RecursionError):
+        return None
+
+
+def _symlink_target(inode):
     size = int(inode.i_size)
     if not 0 < size < 4096:
         return None
@@ -223,10 +308,10 @@ def symlink_target(inode):
     if pointer:
         layer = inode._context.layers[inode.vol.layer_name]
         raw = layer.read(pointer, size + 1)
-        raw = raw[:-1] if raw.endswith(b"\x00") else None
+        raw = raw[:-1] if len(raw) == size + 1 and raw.endswith(b"\x00") else None
     else:
         raw = cached_vfs.read_inode(inode).complete_bytes()
-    if raw and b"\x00" not in raw:
+    if raw and len(raw) == size and b"\x00" not in raw:
         return raw.decode()
 
 
@@ -257,8 +342,32 @@ def xfs_inline_link(inode, size):
 
 def file_at(tree, root, path, mask):
     """Resolve a resident path through this task's dcache, mount stack and root."""
+    try:
+        return _resolve_file(tree, root, path, mask)
+    except (*kernel.READ_ERRORS, KeyError, RecursionError):
+        return None
+
+
+def _top_mount(tree, vfs, address, entry):
+    seen = set()
+    while True:
+        if vfs in seen or vfs not in tree.mounts:
+            raise ValueError("missing or repeated mount in path")
+        seen.add(vfs)
+        covers = tree.children.get((vfs, address))
+        if not covers:
+            return vfs, address, entry
+        if len(covers) != 1:
+            raise ValueError("ambiguous covering mount")
+        covered = tree.mounts.get(covers[0])
+        if not covered or (covered.parent, covered.mountpoint) != (vfs, address):
+            raise ValueError("covering mount backlink mismatch")
+        vfs, address, entry = covers[0], covered.root_dentry, covered.root
+
+
+def _resolve_file(tree, root, path, mask):
     _, vfs, address = tree.scope
-    parents = [(vfs, address, root)]
+    parents = [_top_mount(tree, vfs, address, root)]
     pending = deque(path.split("/"))
     links = 0
     while pending:
@@ -271,35 +380,27 @@ def file_at(tree, root, path, mask):
             continue
         vfs, parent, entry = parents[-1]
         matches = []
-        for child in entry.get_subdirs():
+        for child in iter_subdirs(entry, mask):
             try:
                 if (
                     int(child.d_parent) & mask == parent
                     and child.d_hash.pprev
-                    and child.d_name.name_as_str() == part
+                    and dentry_name(child) == part
                 ):
                     matches.append(child)
-            except kernel.READ_ERRORS:
+            except (*kernel.READ_ERRORS, KeyError, RecursionError):
                 continue
         if len(matches) != 1:
             return None
         entry = matches[0]
         address = entry.vol.offset & mask
-        seen = {vfs}
-        while covers := tree.children.get((vfs, address)):
-            if len(covers) != 1 or covers[0] in seen:
-                return None
-            vfs = covers[0]
-            seen.add(vfs)
-            mount = tree.mounts.get(vfs)
-            if not mount:
-                return None
-            entry, address = mount.root, mount.root_dentry
+        vfs, address, entry = _top_mount(tree, vfs, address, entry)
         pointer = entry.d_inode
         if not pointer or not pointer.is_readable():
             return None
         inode = pointer.dereference()
-        if int(inode.i_sb) & mask != tree.mounts[vfs].sb or not inode.is_valid():
+        mount = tree.mounts.get(vfs)
+        if not mount or int(inode.i_sb) & mask != mount.sb or not inode.is_valid():
             return None
         if inode.is_link:
             links += 1
@@ -343,14 +444,17 @@ VIRTUAL_FS = frozenset(
 
 def walk(tree, mount, path, mask, match=None):
     """Walk a task-visible subtree, skipping overmounts and detached names."""
-    return walk_dentries(
-        mount.root,
-        mount.sb,
-        path,
-        mask,
-        lambda addr: (mount.vfs, addr) in tree.children,
-        match,
-    )
+    try:
+        yield from walk_dentries(
+            mount.root,
+            mount.sb,
+            path,
+            mask,
+            lambda addr: (mount.vfs, addr) in tree.children,
+            match,
+        )
+    except (*kernel.READ_ERRORS, KeyError, RecursionError):
+        return
 
 
 def walk_dentries(root, sb, path, mask, hidden=None, match=None):
@@ -377,7 +481,7 @@ def walk_dentries(root, sb, path, mask, hidden=None, match=None):
                 if (match is None or match(current)) and ip.is_valid():
                     yield current, ip.dereference()
             elif ip.is_dir:
-                for child in entry.get_subdirs():
+                for child in iter_subdirs(entry, mask):
                     try:
                         key = child.vol.offset & mask
                         if (hidden and hidden(key)) or int(
@@ -386,10 +490,10 @@ def walk_dentries(root, sb, path, mask, hidden=None, match=None):
                             continue
                         if not child.d_inode or not child.d_hash.pprev:
                             continue
-                        name = child.d_name.name_as_str()
+                        name = dentry_name(child)
                         if component(name):
                             stack.append((child, current.rstrip("/") + "/" + name))
-                    except kernel.READ_ERRORS:
+                    except (*kernel.READ_ERRORS, KeyError, RecursionError):
                         continue
-        except kernel.READ_ERRORS:
+        except (*kernel.READ_ERRORS, KeyError, RecursionError):
             continue
