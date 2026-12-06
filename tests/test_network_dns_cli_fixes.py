@@ -591,6 +591,55 @@ def test_negative_reply_in_length_checked_python_receive_buffer():
     assert not scan()
 
 
+def test_negative_soa_in_separate_listener_and_client_heaps(monkeypatch):
+    def response(serial=1, owner="cluster.local."):
+        soa = rr(
+            6, PTR + PTR + struct.pack("!5I", serial, 2, 3, 4, 5), name_wire(owner)
+        )
+        return packet(flags=0x8503, ns=[soa])
+
+    def scan(ctx, layer, mm, options):
+        return (
+            list(coredns.scan(ctx, layer, [(0, len(layer.data))], **options)),
+            set(),
+            "observed",
+        )
+
+    monkeypatch.setattr(dns, "_scan_address_space", scan)
+    wire = response()
+
+    def observations(server, client, *, same_mm=False, listeners=(2,)):
+        a, b = task(301, "client"), task(302, "resolver")
+        if same_mm:
+            a.task.mm = b.task.mm
+        layers = {
+            "301": Layer(b"abcdef" + client + b"trailing"),
+            "302": Layer(b"abcdef" + server + b"trailing"),
+        }
+        return list(
+            dns.memory_observations(NS(layers=layers), {1: a, 2: b}, set(listeners))
+        )
+
+    hits = observations(wire, wire)
+    assert {
+        (rec.pid, m.length, m.rcode, m.framed, m.peer_confirmed)
+        for rec, _, _, m in hits
+    } == {(pid, len(wire), "NXDOMAIN", False, True) for pid in (301, 302)}
+    assert not observations(wire, response(2))
+    assert not observations(wire, packet(flags=0x0100))
+    assert not observations(wire, wire, same_mm=True)
+    assert not observations(wire, wire, listeners=())
+    assert not observations(wire, wire, listeners=(1, 2))
+    for data in (response(owner="luster.local."), wire[:-1], packet(flags=0x8503)):
+        if data == wire[:-1]:
+            # An unpadded read must fail when the last byte is unavailable.
+            assert not list(
+                coredns.scan(None, Layer(data), [(0, len(data))], peer_check=True)
+            )
+        else:
+            assert not observations(data, data)
+
+
 def flow_fixture(uid="client", target="server"):
     meta = metadata([service(type="NodePort")], [endpoint_slice(target)])
     net = networking.Topology(

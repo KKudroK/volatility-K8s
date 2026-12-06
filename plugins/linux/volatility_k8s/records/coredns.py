@@ -95,6 +95,8 @@ class DNSMessage:
     sha256: str
     rcode: Optional[str] = None
     framed: bool = False
+    authority_soa: bool = False
+    peer_confirmed: bool = False
 
 
 def _positive_response(flags):
@@ -182,8 +184,8 @@ def _txt(data, pos, end):
     return tuple(strings)
 
 
-def parse_response(data, *, exact=False):
-    """Decode complete sections. A negative answer requires an exact buffer."""
+def parse_response(data, *, exact=False, allow_soa_prefix=False):
+    """Decode complete sections; an unframed SOA prefix needs a peer witness."""
     if len(data) > _MAX_MESSAGE:
         return None
     try:
@@ -210,6 +212,7 @@ def parse_response(data, *, exact=False):
         answers = []
         owners = {qname}
         opt_seen = False
+        authority_soa = False
         for section, count in enumerate((an, ns, ar)):
             for _ in range(count):
                 name, pos = _name(data, pos, boundaries)
@@ -236,6 +239,13 @@ def parse_response(data, *, exact=False):
                     return None
                 if cls == 1 and typ != 41 and ttl > 0x7FFFFFFF:
                     return None
+                if (
+                    section == 1
+                    and typ == 6
+                    and cls == 1
+                    and (name == "." or qname == name or qname.endswith("." + name))
+                ):
+                    authority_soa = True
                 if (
                     cls == 1
                     and section == 0
@@ -271,7 +281,9 @@ def parse_response(data, *, exact=False):
                 pos = end
     except (struct.error, ValueError):
         return None
-    if (exact or negative) and pos != len(data):
+    if pos != len(data) and (
+        exact or (negative and not (allow_soa_prefix and authority_soa))
+    ):
         return None
     if negative:
         answers.append(RecordAnswer(qname, qtype, "NXDOMAIN", None))
@@ -283,6 +295,7 @@ def parse_response(data, *, exact=False):
             pos,
             hashlib.sha256(data[:pos]).hexdigest(),
             "NXDOMAIN" if negative else None,
+            authority_soa=authority_soa,
         )
 
 
@@ -411,7 +424,7 @@ def _frame_lengths(layer, address, start, available):
         return
 
 
-def scan(context, layer, sections, *, queries=False, server=False):
+def scan(context, layer, sections, *, queries=False, server=False, peer_check=False):
     """Yield fully resident DNS messages at validated process addresses."""
     sections = sorted(sections)
     if not sections:
@@ -429,7 +442,7 @@ def scan(context, layer, sections, *, queries=False, server=False):
             available = section_end - address
             start = starts[bisect_right(starts, address) - 1]
             preview = layer.read(address, min(available, 512), pad=True)
-            message = parse_response(preview) or (
+            message = parse_response(preview, allow_soa_prefix=peer_check) or (
                 parse_query(preview) if queries else None
             )
             lengths = (
@@ -438,7 +451,7 @@ def scan(context, layer, sections, *, queries=False, server=False):
                 else set()
             )
             if not message and len(preview) >= _HEADER.size:
-                _, flags, qd, an, _, _ = _HEADER.unpack_from(preview)
+                _, flags, qd, an, ns, _ = _HEADER.unpack_from(preview)
                 if _negative_response(flags, qd, an):
                     for length in sorted(lengths):
                         if _HEADER.size < length <= min(available, _MAX_MESSAGE):
@@ -447,6 +460,11 @@ def scan(context, layer, sections, *, queries=False, server=False):
                             )
                             if message:
                                 break
+                    if not message and peer_check and ns and len(preview) < available:
+                        message = parse_response(
+                            layer.read(address, min(available, _MAX_MESSAGE), pad=True),
+                            allow_soa_prefix=True,
+                        )
                 elif len(preview) < available:
                     preview = layer.read(
                         address, min(available, _MAX_MESSAGE), pad=True
@@ -457,7 +475,7 @@ def scan(context, layer, sections, *, queries=False, server=False):
             if not message:
                 continue
             framed = message.length in lengths
-            if message.rcode and not framed:
+            if message.rcode and not (framed or (peer_check and message.authority_soa)):
                 continue
             # Padded previews may cross absent pages. Verify the entire claimed message.
             resident = layer.read(address, message.length)

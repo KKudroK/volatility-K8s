@@ -2,6 +2,7 @@
 
 import json
 from collections import defaultdict
+from dataclasses import replace
 
 from volatility3.framework.objects import utility
 from volatility3.plugins.linux.volatility_k8s import kernel
@@ -104,6 +105,10 @@ def response_values(observations, resources, zones=()):
             }
             if message.rcode:
                 value.update(rcode=message.rcode, answer=answer.answer)
+                if message.peer_confirmed:
+                    value["validation"] = (
+                        "matching DNS wire in listener and client address spaces"
+                    )
             elif isinstance(answer, coredns.RecordAnswer):
                 value["answer"] = answer.answer
                 if answer.strings:
@@ -165,6 +170,10 @@ def memory_observations(
 ):
     by_mm = {}
     server_packets = set()
+    listener_spaces = set()
+    negative_listeners = defaultdict(set)
+    negative_clients = defaultdict(set)
+    pending = []
     # Scan listeners first so even an earlier-indexed client can be checked
     # against an independently resident server packet.
     for task_address in sorted(index, key=lambda address: address not in dns_servers):
@@ -187,11 +196,17 @@ def memory_observations(
                 report_servers is not None and task_address in report_servers
             )
             key = address, broad
+            if broad:
+                listener_spaces.add(address)
             if key not in by_mm:
                 layer = record.task.add_process_layer()
                 if not layer:
                     continue
-                options = {"queries": report_servers is not None, "server": broad}
+                options = {
+                    "queries": report_servers is not None,
+                    "server": broad,
+                    "peer_check": True,
+                }
                 by_mm[key] = _scan_address_space(
                     context, context.layers[layer], mm, options
                 )
@@ -209,6 +224,16 @@ def memory_observations(
                     )
                 )
             for position, message in messages:
+                if message.rcode:
+                    if task_address in dns_servers:
+                        negative_listeners[message.sha256].add(address)
+                    elif not broad and record.owner.status == "workload":
+                        negative_clients[message.sha256].add(address)
+                    if message.framed:
+                        yield record, address, position, message
+                    elif task_address in dns_servers or not broad:
+                        pending.append((record, address, position, message))
+                    continue
                 if task_address in dns_servers and message.answers:
                     server_packets.add(message.sha256)
                 # Valid RR lengths alone do not establish where a client
@@ -221,6 +246,18 @@ def memory_observations(
                     yield record, address, position, message
         except kernel.READ_ERRORS:
             continue
+
+    # Separate task entries can share an mm. Exclude every known server mm
+    # from client witnesses, even when a duplicate task had no socket record.
+    for record, address, position, message in pending:
+        digest = message.sha256
+        clients = negative_clients[digest] - listener_spaces
+        if (
+            clients
+            and negative_listeners[digest]
+            and (address in clients or address in negative_listeners[digest])
+        ):
+            yield record, address, position, replace(message, peer_confirmed=True)
 
 
 def rows(context, index, metadata, dns_servers):
