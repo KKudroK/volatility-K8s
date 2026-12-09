@@ -304,7 +304,7 @@ class VolatilityK8s(interfaces.plugins.PluginInterface):
             pod = pod.replace("_", "-").lower()
         rows = () if pod == "" else self._rows(items or ALL_ITEMS, pod)
         if items == {"workload_attribution"}:
-            return output.pod_grid(rows)
+            return output.PodGrid(rows)
         if len(items) == 1 and (column := REPORT_TITLES.get(next(iter(items)))):
             return renderers.TreeGrid(
                 [(column, str)],
