@@ -2,8 +2,10 @@
 
 import json
 import re
+import sys
 from typing import NamedTuple, Union
 
+from volatility3.cli import text_renderer
 from volatility3.framework import interfaces, renderers
 
 TextValue = Union[str, interfaces.renderers.BaseAbsentValue]
@@ -137,18 +139,51 @@ def public_text(row):
     return value
 
 
-def pod_grid(rows) -> renderers.TreeGrid:
-    return renderers.TreeGrid(
-        [
-            ("POD UID", str),
-            ("NAMESPACE", str),
-            ("POD NAME", str),
-            ("CONTAINER ID", str),
-            ("PID", int),
-            ("COMM", str),
-        ],
-        ((0, row) for row in rows),
-    )
+class PodGrid(renderers.TreeGrid):
+    def __init__(self, rows):
+        super().__init__(
+            [
+                ("POD-UID", str),
+                ("NAMESPACE", str),
+                ("POD NAME", str),
+                ("CONTAINER ID", str),
+                ("PID", int),
+                ("COMM", str),
+            ],
+            ((0, row) for row in rows),
+        )
+
+
+class PodQuickTextRenderer(text_renderer.QuickTextRenderer):
+    """Use aligned columns for --get-pods in Volatility's default renderer."""
+
+    name = "quick"
+
+    def render(self, grid: interfaces.renderers.TreeGrid) -> None:
+        if not isinstance(grid, PodGrid):
+            return super().render(grid)
+
+        ignored = self.ignored_columns(grid)
+        visible = [
+            (index, column.name)
+            for index, column in enumerate(grid.columns)
+            if column not in ignored
+        ]
+        render_value = self._type_renderers["default"]
+
+        def collect(node, rows):
+            values = [render_value(value) for value in node.values]
+            if self.filter is None or not self.filter.filter(values):
+                rows.append(tuple(printable(values[index]) for index, _ in visible))
+            return rows
+
+        rows = []
+        if grid.populated:
+            grid.visit(None, collect, rows)
+        else:
+            grid.populate(collect, rows)
+        header = tuple(name for _, name in visible)
+        sys.stdout.write("\n" + "\n".join(text_table(header, rows)) + "\n")
 
 
 def scoped_rows(rows, pod):

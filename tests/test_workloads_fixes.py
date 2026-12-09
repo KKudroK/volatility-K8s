@@ -1,6 +1,7 @@
 """Regression cases for memory-backed workload records and both report modes."""
 
 import base64
+import csv
 import json
 import re
 import sqlite3
@@ -11,7 +12,8 @@ from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
 import pytest
-from volatility3 import plugins
+from volatility3 import framework, plugins
+from volatility3.cli import text_renderer
 
 # Register the worktree before importing Volatility plugins, as the CLI does.
 plugins.__path__.insert(0, str(Path(__file__).resolve().parents[1] / "plugins"))
@@ -39,6 +41,45 @@ UUID = "95428562-b457-46c9-a2aa-066b4ff86942"
 CID, SID = "a" * 64, "b" * 64
 IMAGE = "registry.k8s.io/kube-proxy:v1.32.13"
 META = {"uid": UID, "name": "edge-static-pod", "namespace": "test"}
+
+
+def test_get_pods_aligns_text_columns_and_preserves_structured_values(capsys):
+    entry = import_module("volatility3.plugins.linux.volatility-k8s")
+    rows = [
+        (UUID, "exhibit", "ledger-a", CID, 4533, "ledger"),
+        (UID, "kube-system", "kube-apiserver", SID, 1406, "kube-apiserver"),
+    ]
+    plugin = NS(config={"get_pods": True}, _rows=lambda *_: iter(rows))
+    grid = entry.VolatilityK8s.run(plugin)
+    cli_renderers = {
+        cls.name.lower(): cls
+        for cls in framework.class_subclasses(text_renderer.CLIRenderer)
+    }
+    cli_renderers["quick"]().render(grid)
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert lines[0].startswith("POD-UID  ")
+    assert re.search(r"exhibit {2,}ledger-a", lines[2])
+    assert lines[0].index("POD NAME") == lines[2].index("ledger-a")
+    assert lines[0].index("POD NAME") == lines[3].index("kube-apiserver")
+
+    text_renderer.JsonLinesRenderer().render(grid)
+    first = json.loads(capsys.readouterr().out.strip().splitlines()[0])
+    assert first == {
+        "POD-UID": UUID,
+        "NAMESPACE": "exhibit",
+        "POD NAME": "ledger-a",
+        "CONTAINER ID": CID,
+        "PID": 4533,
+        "COMM": "ledger",
+        "__children": [],
+    }
+
+    text_renderer.CSVRenderer().render(grid)
+    csv_rows = csv.DictReader(capsys.readouterr().out.splitlines())
+    assert next(csv_rows) == {
+        "TreeDepth": "0",
+        **{key: str(value) for key, value in first.items() if key != "__children"},
+    }
 
 
 class Memory:
