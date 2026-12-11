@@ -20,6 +20,12 @@ from volatility3.plugins.linux.volatility_k8s.records import kubernetes
 
 MISSING = "NOT RECOVERED"
 MODES = {"iptables", "nftables", "ipvs"}
+IPVS_RULES = {"IPVS Virtual Service", "IPVS Destination"}
+RULES_WITH_VA = IPVS_RULES | {
+    "Kernel Netfilter Rule",
+    "Kernel Service Map",
+    "CNI BPF Map",
+}
 frontends = network.frontends
 valid_ip = network.valid_ip
 verified_ref = services.verified_ref
@@ -343,14 +349,23 @@ def table(header, rows):
     return list(output.text_table(header, rows)) if rows else []
 
 
-def ipvs_line(rule):
+def rule_line(rule):
     detail = rule.detail
+    # iptables-nft REJECT has a ServicePortName without a chain. Legacy rules
+    # always have a chain and their comments may contain literal VA text.
+    if rule.label in RULES_WITH_VA or (
+        rule.label == "Kernel Service Rule"
+        and rule.service_port_name
+        and not rule.chain
+    ):
+        detail = output.public_service_detail(detail)
     if rule.label == "IPVS Destination" and rule.frontend:
         ip, port, protocol = rule.frontend
-        frontend = f"{dns_report.format_endpoint(str(ip), port)}/{protocol}"
-        if frontend not in detail:
-            detail += f" (for {frontend})"
-    return field(rule.label, detail)
+        frontend = dns_report.format_endpoint(str(ip), port)
+        suffix = f" (for {frontend}/{protocol})"
+        if not detail.endswith(suffix):
+            detail = detail.removesuffix(f" (for {ip}:{port}/{protocol})") + suffix
+    return field(rule.label if rule.label in IPVS_RULES else "Service Rules", detail)
 
 
 def service_details(resources, modes, rules):
@@ -420,11 +435,7 @@ def service_details(resources, modes, rules):
         observed = sorted({rule.mode for rule in matches if rule.mode})
         mode = configured or (", ".join(observed) + " (observed)" if observed else None)
         lines.append(field("Proxy Mode", mode))
-        for rule in dict.fromkeys(rules.get(meta["uid"], ())):
-            if rule.label not in ("IPVS Virtual Service", "IPVS Destination"):
-                lines.append(field("Service Rules", rule.detail))
-            if rule.label in ("IPVS Virtual Service", "IPVS Destination"):
-                lines.append(ipvs_line(rule))
+        lines.extend(dict.fromkeys(map(rule_line, rules.get(meta["uid"], ()))))
         lines.append("")
     return lines
 
@@ -724,17 +735,14 @@ def reports(context, module, index, files, catalog, metadata, pod):
     info = service_details(resources, modes, matched_rules)
     if pod is None:
         associated = {r for matches in matched_rules.values() for r in matches}
-        unmatched = [
-            r
-            for r in dict.fromkeys(rules)
-            if r not in associated
-            and r.label in ("IPVS Virtual Service", "IPVS Destination")
-        ]
+        unmatched = dict.fromkeys(
+            rule_line(r) for r in rules if r.label in IPVS_RULES and r not in associated
+        )
         if unmatched:
             info.extend(
                 (
                     "[UNMATCHED KERNEL IPVS SERVICES]",
-                    *(ipvs_line(r) for r in unmatched),
+                    *unmatched,
                 )
             )
     for title, block in (

@@ -110,6 +110,10 @@ def public_payload(value):
     return value
 
 
+def public_service_detail(detail):
+    return re.sub(r", [\w ]+ VA 0x[0-9a-fA-F]+", "", detail)
+
+
 def public_text(row):
     value = row.text_value
     if isinstance(value, str) and row.field in STRUCTURED_FIELDS.get(row.item, ()):
@@ -125,9 +129,7 @@ def public_text(row):
             )
             and isinstance(payload.get("detail"), str)
         ):
-            payload["detail"] = re.sub(
-                r", [\w ]+ VA 0x[0-9a-fA-F]+", "", payload["detail"]
-            )
+            payload["detail"] = public_service_detail(payload["detail"])
         if row.item == "dns_service_discovery":
             payload.pop("sha256", None)
         if (
