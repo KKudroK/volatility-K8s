@@ -499,19 +499,8 @@ def flow_details(flows, pods):
         )
         if flow.get("conntrack_only"):
             path.append(field("Socket Owner", "NO SOCKET OWNER"))
-            if flow["source_uid"]:
-                path.append(
-                    field(
-                        "Source Pod Evidence",
-                        "source IP on workload network namespace interface",
-                    )
-                )
             if flow.get("conntrack_state"):
                 path.append(field("Conntrack State", flow["conntrack_state"]))
-        if flow.get("destination_pod_evidence"):
-            path.append(
-                field("Destination Pod Evidence", flow["destination_pod_evidence"])
-            )
         if flow.get("fd") is not None:
             path.append(
                 field(
@@ -748,8 +737,6 @@ def reports(context, module, index, files, catalog, metadata, pod):
                     *(ipvs_line(r) for r in unmatched),
                 )
             )
-    if limitation:
-        info.append(field("Collection Limitation", limitation))
     for title, block in (
         ("SERVICE INFORMATION", info),
         ("SERVICE BACKENDS", candidate_section(candidates, pods)),

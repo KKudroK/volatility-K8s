@@ -282,7 +282,8 @@ def test_full_and_single_dataplane_rows_with_no_conntrack(monkeypatch):
         ("IPVS Destination", "10.244.0.68 port 9000"),
     ):
         assert traffic.field(label, val) in report
-    assert issue in report and "[UNMATCHED KERNEL IPVS SERVICES]" in report
+    assert "[UNMATCHED KERNEL IPVS SERVICES]" in report
+    assert "Collection Limitation" not in report
 
     def unreadable(*args):
         raise ValueError("no table")
@@ -739,7 +740,7 @@ def test_nodeport_backend_assessment_and_filtered_tree_grid(
         assert len(grid_values(output.tree_grid(rows, client))) == 1
 
 
-def test_udp_flow_shows_targetref_and_preserves_each_service_port(monkeypatch):
+def test_udp_flow_shows_backend_uid_and_preserves_each_service_port(monkeypatch):
     meta, net, inv, entry, index = flow_fixture()
     meta.services[0]["spec"]["ports"].append(
         dict(name="http2", port=8081, targetPort=9000, protocol="UDP")
@@ -750,19 +751,19 @@ def test_udp_flow_shows_targetref_and_preserves_each_service_port(monkeypatch):
     monkeypatch.setattr(network, "collect_topology", lambda *args: net)
     monkeypatch.setattr(network, "collect_sockets", lambda *args: inv)
     monkeypatch.setattr(
-        network, "collect_service_connections", lambda *args: ([entry], None, [])
+        network,
+        "collect_service_connections",
+        lambda *args: ([entry], "14 incomplete nf_conntrack buckets", []),
     )
     monkeypatch.setattr(traffic, "proxy_modes", lambda *args: ())
     (text,) = traffic.reports(None, None, index, None, None, meta, None)
-    for label, value in (
-        ("Frontend", "NodePort"),
-        ("Destination Pod UID", "server"),
-        (
-            "Destination Pod Evidence",
-            "translated endpoint matches EndpointSlice Pod targetRef",
-        ),
-    ):
-        assert traffic.field(label, value) in text
+    assert traffic.field("Frontend", "NodePort") in text
+    assert traffic.field("Destination Pod UID", "server") in text
+    assert not [
+        line
+        for line in text.splitlines()
+        if line.startswith(("Destination Pod Evidence", "Collection Limitation"))
+    ]
     header, _, first, second = (
         text.split("[SERVICE BACKENDS]\n")[1].split("\n\n")[0].splitlines()
     )
@@ -777,7 +778,28 @@ def test_udp_flow_shows_targetref_and_preserves_each_service_port(monkeypatch):
         {"addresses": [BACKEND], "targetRef": {"kind": "Pod", "uid": "other"}}
     )
     (text,) = traffic.reports(None, None, index, None, None, meta, None)
-    assert "Destination Pod Evidence" not in text
+    assert "Destination Pod UID" not in text
+
+
+def test_conntrack_only_report_shows_source_uid_without_evidence_line(monkeypatch):
+    meta, net, _, entry, index = flow_fixture()
+    source = "10.244.0.42"
+    net.task_netns[1] = 3
+    net.namespaces[3] = {"interfaces": [dev("eth0", source)]}
+    entry.update(
+        original=(source, 42100, NODE, 30080), reply=(BACKEND, 9000, source, 42100)
+    )
+    inv = inventory()
+    monkeypatch.setattr(network, "collect_topology", lambda *args: net)
+    monkeypatch.setattr(network, "collect_sockets", lambda *args: inv)
+    monkeypatch.setattr(
+        network, "collect_service_connections", lambda *args: ([entry], None, [])
+    )
+    monkeypatch.setattr(traffic, "proxy_modes", lambda *args: ())
+    (text,) = traffic.reports(None, None, index, None, None, meta, None)
+    assert traffic.field("Socket Owner", "NO SOCKET OWNER") in text
+    assert traffic.field("Source Pod UID", "client") in text
+    assert "Source Pod Evidence" not in text
 
 
 def test_snat_describes_translated_source_and_no_selected_backend():
