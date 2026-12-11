@@ -212,10 +212,19 @@ def test_nodeport_addresses_require_correct_interface_and_family(family):
     assert exposure[ip_address(host), 30080, "UDP", "svc"] == "NodePort"
 
 
-def test_full_and_single_dataplane_rows_with_no_conntrack(monkeypatch):
+@pytest.mark.parametrize(
+    ("virtual_ip", "dest_ip", "frontend_text"),
+    [
+        ("192.0.2.200", BACKEND, "192.0.2.200:8081/TCP"),
+        ("fd00::200", "fd00::68", "[fd00::200]:8081/TCP"),
+    ],
+)
+def test_full_and_single_dataplane_rows_with_no_conntrack(
+    monkeypatch, virtual_ip, dest_ip, frontend_text
+):
     net = networking.Topology(host_netns=1)
     frontend = (ip_address(VIP), 8080, "UDP")
-    orphan = (ip_address("192.0.2.200"), 8081, "TCP")
+    orphan = (ip_address(virtual_ip), 8081, "TCP")
     rules = [
         dataplane.Evidence(
             "Kernel Service Rule",
@@ -225,16 +234,21 @@ def test_full_and_single_dataplane_rows_with_no_conntrack(monkeypatch):
             frontend,
         ),
         dataplane.Evidence(
-            "IPVS Virtual Service", "192.0.2.200 port 8081/TCP", "ipvs", frontend=orphan
+            "IPVS Virtual Service",
+            f"{virtual_ip} port 8081/TCP, virtual service VA 0x100",
+            "ipvs",
+            frontend=orphan,
         ),
         dataplane.Evidence(
             "IPVS Destination",
-            "10.244.0.68 port 9000, ip_vs_dest VA 0x123",
+            f"{dest_ip} port 9000 (for {virtual_ip}:8081/TCP), "
+            "ip_vs_dest VA 0x200, virtual service VA 0x100",
             "ipvs",
             frontend=orphan,
-            destination=(BACKEND, 9000),
+            destination=(dest_ip, 9000),
         ),
     ]
+    rules.append(rules[-1]._replace(detail=rules[-1].detail.replace("0x200", "0x201")))
     issue = "nftables: kernel list backlink mismatch"
     monkeypatch.setattr(dataplane, "collect", lambda *args: (rules, [issue]))
     monkeypatch.setattr(
@@ -263,25 +277,26 @@ def test_full_and_single_dataplane_rows_with_no_conntrack(monkeypatch):
     )
     assert data["ipvs_virtual_service"]["frontend_port"] == 8081
     assert data["ipvs_destination"] == dict(
-        frontend_ip="192.0.2.200",
+        frontend_ip=virtual_ip,
         frontend_port=8081,
         protocol="TCP",
-        destination_ip=BACKEND,
+        destination_ip=dest_ip,
         destination_port=9000,
         mode="ipvs",
-        detail="10.244.0.68 port 9000",
+        detail=f"{dest_ip} port 9000 (for {virtual_ip}:8081/TCP)",
     )
     limit = next(r for r in rows if r.field == "conntrack_collection")
     assert all(x in limit.text_value for x in (issue, "conntrack incomplete"))
     (report,) = traffic.reports(None, None, {}, None, None, meta, None)
+    lines = report.splitlines()
     for label, val in (
         ("Proxy Mode", "nftables (observed)"),
         ("Service Rules", "nftables reject"),
         ("Session Affinity", "ClientIP"),
-        ("IPVS Virtual Service", "192.0.2.200 port 8081"),
-        ("IPVS Destination", "10.244.0.68 port 9000"),
+        ("IPVS Virtual Service", f"{virtual_ip} port 8081/TCP"),
+        ("IPVS Destination", f"{dest_ip} port 9000 (for {frontend_text})"),
     ):
-        assert traffic.field(label, val) in report
+        assert lines.count(traffic.field(label, val)) == 1
     assert "[UNMATCHED KERNEL IPVS SERVICES]" in report
     assert "Collection Limitation" not in report
 
@@ -297,6 +312,63 @@ def test_full_and_single_dataplane_rows_with_no_conntrack(monkeypatch):
         and recovered == rules
         and issue in limitation
         and "no table" in limitation
+    )
+
+
+def test_service_details_deduplicate_visible_rule_locations():
+    frontend = (ip_address(VIP), 8080, "UDP")
+    detail = "nat/KUBE-SVC-AAAAAAAAAAAAAAAA"
+    reject = "iptables filter/KUBE-SERVICES, REJECT, edge/web:http has no endpoints"
+    comment = (
+        "iptables IPv4 filter/KUBE-SVC-AAAAAAAAAAAAAAAA, DROP, "
+        "map ID 42 with token 0xfeed, owner VA 0x1234 deadline, nft_rule VA 0xbeef"
+    )
+    map_details = [
+        f"nftables ip kube-proxy/no-endpoint-services, {VIP}:{port}/UDP -> goto reject"
+        for port in (8080, 8081)
+    ]
+    first = dataplane.Evidence(
+        "Kernel Netfilter Rule",
+        f"{detail}, nft_rule VA 0x100",
+        "iptables",
+        chain="KUBE-SVC-AAAAAAAAAAAAAAAA",
+    )
+    rules = [
+        first,
+        first._replace(detail=f"{detail}, nft_rule VA 0x200"),
+        dataplane.Evidence(
+            "Kernel Service Rule",
+            f"{reject}, nft_rule VA 0x300",
+            "iptables",
+            service_port_name="edge/web:http",
+        ),
+        dataplane.Evidence("Kernel Service Rule", comment, "iptables", first.chain),
+        *(
+            dataplane.Evidence(
+                "Kernel Service Rule",
+                rule,
+                "nftables",
+                "no-endpoint-services",
+                (ip_address(VIP), port, "UDP"),
+            )
+            for rule, port in zip(map_details, (8080, 8081))
+        ),
+        dataplane.Evidence(
+            "IPVS Destination",
+            f"{BACKEND} port 9000, ip_vs_dest VA 0x400",
+            "ipvs",
+            frontend=frontend,
+            destination=(BACKEND, 9000),
+        ),
+    ]
+    lines = traffic.service_details([service()], set(), {"svc": rules})
+    assert [line for line in lines if line.startswith("Service Rules")] == [
+        traffic.field("Service Rules", value)
+        for value in (detail, reject, comment, *map_details)
+    ]
+    assert (
+        traffic.field("IPVS Destination", f"{BACKEND} port 9000 (for {VIP}:8080/UDP)")
+        in lines
     )
 
 
