@@ -82,11 +82,11 @@ vol -p ./plugins volatility-k8s --help
 
 ### 2. 분석 명령 실행하기
 
-먼저 분석할 덤프(`-f`)와 해당 커널 빌드의 심볼 경로(`-s`)를 지정한다. 아래는 제출용 샘플의 경로다. 다른 덤프를 쓸 때는 두 값만 바꾸면 된다. 심볼 파일이 `isf/linux/`에 있으면 `-s`에는 `isf/`를 지정한다.
+아래 예시 경로를 분석할 메모리 덤프(`-f`)와 해당 커널 빌드에 맞는 심볼 디렉터리(`-s`)의 경로로 바꾼다. 심볼 파일이 `./dump/isf/linux/`에 있으면 `ISF`에 `./dump/isf`를 지정한다.
 
 ```sh
-DUMP=./dump/submission/Sample.lime
-ISF=./dump/submission/isf
+DUMP=./dump/example.lime
+ISF=./dump/isf
 ```
 
 플러그인 이름 뒤에 **기능 옵션 하나**를 붙인다. 예를 들어 `--get-pods`는 프로세스별 Pod 소속을, `--pod-sockets`는 Pod별 소켓과 소유 프로세스를 보여 준다.
@@ -105,15 +105,15 @@ vol --offline -p ./plugins -s "$ISF" -f "$DUMP" -o ./output/recovered volatility
 
 ### 3. 특정 Pod 지정하기
 
-`--pod`를 생략하면 덤프에서 확인한 모든 Pod가 조사 대상이다. 한 Pod만 조사하려면 `--get-pods` 출력의 **`POD-UID` 열에서 전체 값**을 복사해 `--pod`에 전달한다. 아래는 제출용 샘플에서 `exhibit` 네임스페이스의 `ledger-a`만 골라 프로세스 트리를 조회하는 예다.
+`--pod`를 생략하면 덤프에서 확인한 모든 Pod가 조사 대상이다. 아래는 `example-namespace` 네임스페이스에 있는 `example-pod`의 프로세스 트리를 조회하는 예다. 실제 분석에서는 `--get-pods` 출력의 **`POD-UID` 열에서 조사할 Pod의 전체 UID**를 복사해 아래 `POD_UID` 값을 바꾼다.
 
 ```sh
-POD_UID=0c542174-7477-4c6d-8959-b6c7bd4f921d
+POD_UID=12345678-1234-4abc-8def-1234567890ab
 vol --offline -p ./plugins -s "$ISF" -f "$DUMP" volatility-k8s --container-process-tree --pod "$POD_UID"
 ```
 
 `--describe-pods`를 단독으로 실행할 때는 정확한 Pod 이름도 쓸 수 있다. 다른 네임스페이스에 같은 이름이 있으면 일치하는 Pod가 모두 표시되므로, 하나만 선택하려면 전체 UID를 사용한다.
 
 ```sh
-vol --offline -p ./plugins -s "$ISF" -f "$DUMP" volatility-k8s --describe-pods --pod ledger-a
+vol --offline -p ./plugins -s "$ISF" -f "$DUMP" volatility-k8s --describe-pods --pod example-pod
 ```

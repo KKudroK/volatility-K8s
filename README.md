@@ -82,11 +82,11 @@ vol -p ./plugins volatility-k8s --help
 
 ### 2. Run an analysis
 
-Set the path to the memory dump (`-f`) and the symbol directory for its kernel build (`-s`). The paths below are for the contest submission sample. Replace them with your own paths when analyzing another dump. If the symbol file is under `isf/linux/`, pass `isf/` to `-s`.
+Replace the example paths below with the path to your memory dump (`-f`) and the symbol directory for the matching kernel build (`-s`). If the symbol file is in `./dump/isf/linux/`, set `ISF` to `./dump/isf`.
 
 ```sh
-DUMP=./dump/submission/Sample.lime
-ISF=./dump/submission/isf
+DUMP=./dump/example.lime
+ISF=./dump/isf
 ```
 
 Place **one feature flag** after the plugin name. For example, the first command shows which Pod owns each process. The second shows sockets and their owners, grouped by Pod.
@@ -105,15 +105,15 @@ vol --offline -p ./plugins -s "$ISF" -f "$DUMP" -o ./output/recovered volatility
 
 ### 3. Select a Pod
 
-By default, the plugin analyzes all Pods it can identify in the dump. To select one, copy its **full UID from the `POD-UID` column** in the `--get-pods` output and pass it to `--pod`. This example shows the process tree for `ledger-a` in the `exhibit` namespace of the submission sample.
+By default, the plugin analyzes all Pods it can identify in the dump. The example below shows the process tree for `example-pod` in the `example-namespace` namespace. To select a Pod from your dump, replace the example `POD_UID` with its **full UID from the `POD-UID` column** in the `--get-pods` output.
 
 ```sh
-POD_UID=0c542174-7477-4c6d-8959-b6c7bd4f921d
+POD_UID=12345678-1234-4abc-8def-1234567890ab
 vol --offline -p ./plugins -s "$ISF" -f "$DUMP" volatility-k8s --container-process-tree --pod "$POD_UID"
 ```
 
 When `--describe-pods` is the selected feature, `--pod` also accepts an exact Pod name. If that name appears in several namespaces, the report includes every matching Pod. Use the full UID to select a single match.
 
 ```sh
-vol --offline -p ./plugins -s "$ISF" -f "$DUMP" volatility-k8s --describe-pods --pod ledger-a
+vol --offline -p ./plugins -s "$ISF" -f "$DUMP" volatility-k8s --describe-pods --pod example-pod
 ```
