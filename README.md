@@ -60,6 +60,24 @@ We built `volatility-k8s` to answer that question by tracing **process → conta
 | Kubernetes gives Services DNS names. The same short name can resolve to different Services in different namespaces. | `--service-dns` recovers DNS responses and matches them against Service records. | Query names, response records, TTLs, and the associated Service names, namespaces, and addresses. The report distinguishes observed responses from names inferred from configuration. |
 | A Service virtual IP can distribute connections across several backends. The destination IP and port can change as a connection is forwarded. | `--service-backends` identifies candidates from EndpointSlices and matches sockets against connection tracking (conntrack) entries. | Backend candidates and destination translations from the original and reply tuples. When a translated connection can be tied to the Service, the report shows the selected backend IP and port. |
 
+## Compatibility
+
+We analyzed memory dumps from **19 OS releases** across **7 Linux distributions**. We verified process-to-Pod attribution on **24 combinations of OS release and kernel build**.
+
+| Distribution | OS version | Linux kernel version |
+| --- | --- | --- |
+| Ubuntu | 20.04–26.04 | 5.4–7.0 |
+| Rocky Linux | 8.10–10.3 | 4.18–6.12 |
+| Debian | 10–13 | 4.19–6.12 |
+| Fedora Cloud | 43–45 | 6.17–7.2 |
+| openSUSE Leap | 15.6–16.0 | 6.4–6.12 |
+| AlmaLinux | 8.10 | 4.18 |
+| Amazon Linux | 2023.12.20261118 | 6.18 |
+
+- **Analysis tools** — `volatility-k8s` 0.17.0 and Volatility 3 version 2.28.2
+- **Memory dump** — A LiME dump captured with AVML on a Linux amd64 node
+- **Symbol file** — An ISF matching the kernel build running on the node at capture time
+
 ## Usage
 
 ### 1. Install and check the plugin

@@ -60,6 +60,24 @@ Volatility 3의 기본 Linux 플러그인인 `linux.pslist`, `linux.lsof`, `linu
 | Kubernetes는 Service에 DNS 이름을 부여한다. 서로 다른 네임스페이스에서 같은 짧은 이름이 서로 다른 Service를 가리킬 수 있다. | `--service-dns`는 메모리에 남은 DNS 응답을 복원하고 Kubernetes Service 정보와 대조한다. | 질의 이름, 응답 레코드, TTL과 함께 Service 이름, 네임스페이스, 주소를 확인할 수 있다. 설정으로 구성한 이름 후보와 실제 관측한 응답은 구분해 표시한다. |
 | 하나의 Service 가상 IP로 들어오는 연결이 여러 백엔드에 분배될 수 있으며, 연결 과정에서 목적지 IP와 포트가 바뀔 수 있다. | `--service-backends`는 EndpointSlice에서 백엔드 후보를 찾고, 소켓과 conntrack을 대조해 연결이 실제로 전달된 대상을 추적한다. | 백엔드 후보와 conntrack의 원본 및 응답 튜플에 남은 목적지 변환 정보를 확인할 수 있다. 해당 연결을 Service에 연결할 근거가 있으면 실제 백엔드 IP와 포트도 표시된다. |
 
+## 지원 환경
+
+Linux 배포판 **7종**의 OS 릴리스 **19개**에서 수집한 메모리 덤프를 분석했다. OS와 커널 빌드의 **24가지 조합**에서 프로세스가 어느 Pod에 속하는지 확인했다.
+
+| 배포판 | OS 버전 | Linux 커널 버전 |
+| --- | --- | --- |
+| Ubuntu | 20.04–26.04 | 5.4–7.0 |
+| Rocky Linux | 8.10–10.3 | 4.18–6.12 |
+| Debian | 10–13 | 4.19–6.12 |
+| Fedora Cloud | 43–45 | 6.17–7.2 |
+| openSUSE Leap | 15.6–16.0 | 6.4–6.12 |
+| AlmaLinux | 8.10 | 4.18 |
+| Amazon Linux | 2023.12.20261118 | 6.18 |
+
+- **분석 도구** — `volatility-k8s` 0.17.0, Volatility 3 버전 2.28.2
+- **메모리 덤프** — Linux amd64 노드에서 AVML로 수집한 LiME 형식의 덤프
+- **심볼 파일** — 수집 당시 노드의 커널 빌드와 일치하는 ISF
+
 ## 사용 방법
 
 ### 1. 설치하고 플러그인 확인하기
